@@ -657,7 +657,7 @@ export function SettingsView({
                 <p className="text-xs text-slate-400">
                   Установлена версия:{" "}
                   <span className="text-slate-200 font-semibold font-mono">
-                    Костёр v{appUpdate?.current_version ?? "1.0.1"}
+                    Костёр v{appUpdate?.current_version ?? "1.0.2"}
                   </span>
                 </p>
               </div>

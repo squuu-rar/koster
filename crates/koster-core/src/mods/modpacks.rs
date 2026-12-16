@@ -662,7 +662,13 @@ pub async fn install_mrpack_from_file(
         let completed = Arc::new(AtomicU32::new(0));
         let concurrency = config.max_concurrent_downloads.clamp(1, 16);
         let sem = Arc::new(Semaphore::new(concurrency));
-        let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+
+        enum MrpackJobOutcome {
+            Downloaded,
+            FallbackManual(ManualDownloadItem),
+        }
+
+        let mut join_set: JoinSet<Result<MrpackJobOutcome>> = JoinSet::new();
 
         emit_stage(
             &on_event,
@@ -690,11 +696,47 @@ pub async fn install_mrpack_from_file(
                 if cancel_c.as_ref().is_some_and(LaunchCancelToken::is_cancelled) {
                     return Err(KosterError::Cancelled);
                 }
+
+                let display_name = rel_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let target_subdir = rel_path
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .map(|s| s.replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "mods".to_string());
+
+                let cur_done = done_c.load(Ordering::SeqCst);
+                emit_stage(
+                    &tx_c,
+                    format!("Скачивание файлов: {cur_done} / {total_files} · {display_name}"),
+                    cur_done,
+                    total_files.max(1),
+                );
+
+                let fallback_item = ManualDownloadItem {
+                    mod_name: display_name.clone(),
+                    file_name: display_name.clone(),
+                    target_subdir,
+                    expected_sha1: expected_hash.as_ref().map(|h| h.hex.clone()),
+                    website_url: urls.first().cloned().unwrap_or_default(),
+                    source_project_id: None,
+                    source_file_id: None,
+                };
+
                 if urls.is_empty() {
-                    return Err(KosterError::ArchiveError(format!(
-                        "В .mrpack отсутствует URL загрузки для файла {}",
-                        rel_path.display()
-                    )));
+                    warn!(file = %rel_path.display(), "No download URLs in .mrpack entry; queuing for manual pickup");
+                    let now_done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    emit_stage(
+                        &tx_c,
+                        format!("Скачивание файлов: {now_done} / {total_files} · {display_name}"),
+                        now_done,
+                        total_files.max(1),
+                    );
+                    return Ok(MrpackJobOutcome::FallbackManual(fallback_item));
                 }
 
                 let mut last_err: Option<KosterError> = None;
@@ -723,24 +765,34 @@ pub async fn install_mrpack_from_file(
                         }
                     }
                 }
-                if let Some(err) = last_err {
-                    return Err(err);
-                }
 
                 let now_done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
                 emit_stage(
                     &tx_c,
-                    format!("Скачивание файлов: {now_done} / {total_files}"),
+                    format!("Скачивание файлов: {now_done} / {total_files} · {display_name}"),
                     now_done,
                     total_files.max(1),
                 );
-                Ok(())
+
+                if let Some(err) = last_err {
+                    warn!(
+                        file = %display_name,
+                        error = %err,
+                        "All mirrors failed for .mrpack file; preserving instance and queuing for manual download"
+                    );
+                    return Ok(MrpackJobOutcome::FallbackManual(fallback_item));
+                }
+
+                Ok(MrpackJobOutcome::Downloaded)
             });
         }
 
+        let mut downloaded_files = 0_usize;
+        let mut pending_manual: Vec<ManualDownloadItem> = Vec::new();
         while let Some(res) = join_set.join_next().await {
             match res {
-                Ok(Ok(())) => {}
+                Ok(Ok(MrpackJobOutcome::Downloaded)) => downloaded_files += 1,
+                Ok(Ok(MrpackJobOutcome::FallbackManual(item))) => pending_manual.push(item),
                 Ok(Err(err)) => {
                     join_set.abort_all();
                     return Err(err);
@@ -754,6 +806,12 @@ pub async fn install_mrpack_from_file(
 
         if cancel.is_some_and(LaunchCancelToken::is_cancelled) {
             return Err(KosterError::Cancelled);
+        }
+
+        if total_files > 0 && downloaded_files == 0 && pending_manual.is_empty() {
+            return Err(KosterError::ArchiveError(
+                "Не удалось скачать ни одного файла модпака .mrpack".to_string(),
+            ));
         }
 
         emit_stage(
@@ -777,10 +835,10 @@ pub async fn install_mrpack_from_file(
 
         Ok(ModpackInstallOutcome {
             instance,
-            downloaded_files: total_files as usize,
+            downloaded_files,
             modrinth_fallback_files: 0,
             extracted_overrides,
-            pending_manual: Vec::new(),
+            pending_manual,
         })
     }
     .await;
@@ -946,11 +1004,12 @@ pub async fn install_curseforge_pack_from_file_with_bases(
             expected_hash: Option<ExpectedHash>,
             kind: ContentKind,
             meta: InstalledModMeta,
+            manual_item: ManualDownloadItem,
+            used_modrinth_fallback: bool,
         }
 
         let mut download_jobs: Vec<CfDownloadJob> = Vec::new();
         let mut pending_manual: Vec<ManualDownloadItem> = Vec::new();
-        let mut modrinth_fallback_files = 0_usize;
 
         for cf_file in cf_files {
             let summary = cf_mods.get(&cf_file.mod_id);
@@ -972,29 +1031,44 @@ pub async fn install_curseforge_pack_from_file_with_bases(
             let file_page_url =
                 curseforge_file_page_url(website_base, cf_file.mod_id, cf_file.id);
 
-            let resolved: Option<(String, ModSource, Option<String>, Option<String>)> =
-                if let Some(url) = cf_file.download_url.clone() {
-                    Some((
-                        url,
-                        ModSource::CurseForge,
-                        Some(cf_file.mod_id.to_string()),
-                        Some(cf_file.id.to_string()),
-                    ))
-                } else if let Some(sha) = cf_file.sha1.as_deref()
-                    && let Some(mr_match) = modrinth_matches.get(sha)
-                {
-                    modrinth_fallback_files += 1;
-                    Some((
-                        mr_match.download_url.clone(),
-                        ModSource::Modrinth,
-                        Some(mr_match.project_id.clone()),
-                        Some(mr_match.version_id.clone()),
-                    ))
-                } else {
-                    None
-                };
+            struct ResolvedCfSource {
+                url: String,
+                source: ModSource,
+                project_id: Option<String>,
+                version_id: Option<String>,
+                used_modrinth_fallback: bool,
+            }
 
-            let Some((url, source, project_id, version_id)) = resolved else {
+            let resolved = if let Some(url) = cf_file.download_url.clone() {
+                Some(ResolvedCfSource {
+                    url,
+                    source: ModSource::CurseForge,
+                    project_id: Some(cf_file.mod_id.to_string()),
+                    version_id: Some(cf_file.id.to_string()),
+                    used_modrinth_fallback: false,
+                })
+            } else if let Some(sha) = cf_file.sha1.as_deref()
+                && let Some(mr_match) = modrinth_matches.get(sha)
+            {
+                Some(ResolvedCfSource {
+                    url: mr_match.download_url.clone(),
+                    source: ModSource::Modrinth,
+                    project_id: Some(mr_match.project_id.clone()),
+                    version_id: Some(mr_match.version_id.clone()),
+                    used_modrinth_fallback: true,
+                })
+            } else {
+                None
+            };
+
+            let Some(ResolvedCfSource {
+                url,
+                source,
+                project_id,
+                version_id,
+                used_modrinth_fallback,
+            }) = resolved
+            else {
                 pending_manual.push(ManualDownloadItem {
                     mod_name,
                     file_name: cf_file.file_name,
@@ -1009,6 +1083,15 @@ pub async fn install_curseforge_pack_from_file_with_bases(
 
             let safe_filename = sanitize_download_filename(&cf_file.file_name)?;
             let dest_path = game_dir.join(kind.game_subdir()).join(&safe_filename);
+            let manual_item = ManualDownloadItem {
+                mod_name: mod_name.clone(),
+                file_name: safe_filename.clone(),
+                target_subdir: target_subdir.to_string(),
+                expected_sha1: cf_file.sha1.clone(),
+                website_url: file_page_url,
+                source_project_id: Some(cf_file.mod_id.to_string()),
+                source_file_id: Some(cf_file.id.to_string()),
+            };
             let meta = InstalledModMeta {
                 filename: safe_filename,
                 name: mod_name,
@@ -1028,6 +1111,8 @@ pub async fn install_curseforge_pack_from_file_with_bases(
                 expected_hash: cf_file.sha1.as_deref().map(ExpectedHash::sha1),
                 kind,
                 meta,
+                manual_item,
+                used_modrinth_fallback,
             });
         }
 
@@ -1035,7 +1120,17 @@ pub async fn install_curseforge_pack_from_file_with_bases(
         let completed = Arc::new(AtomicU32::new(0));
         let concurrency = config.max_concurrent_downloads.clamp(1, 16);
         let sem = Arc::new(Semaphore::new(concurrency));
-        let mut join_set: JoinSet<Result<(ContentKind, InstalledModMeta)>> = JoinSet::new();
+
+        enum CfJobOutcome {
+            Downloaded {
+                kind: ContentKind,
+                meta: InstalledModMeta,
+                used_modrinth_fallback: bool,
+            },
+            FallbackManual(ManualDownloadItem),
+        }
+
+        let mut join_set: JoinSet<Result<CfJobOutcome>> = JoinSet::new();
 
         emit_stage(
             &on_event,
@@ -1059,7 +1154,20 @@ pub async fn install_curseforge_pack_from_file_with_bases(
 
             join_set.spawn(async move {
                 let _permit = permit;
-                http_c
+                if cancel_c.as_ref().is_some_and(LaunchCancelToken::is_cancelled) {
+                    return Err(KosterError::Cancelled);
+                }
+
+                let filename = job.meta.filename.clone();
+                let cur_done = done_c.load(Ordering::SeqCst);
+                emit_stage(
+                    &tx_c,
+                    format!("Скачивание файлов: {cur_done} / {total_dl} · {filename}"),
+                    cur_done,
+                    total_dl.max(1),
+                );
+
+                match http_c
                     .download_file_cancellable(
                         &job.url,
                         &job.dest_path,
@@ -1067,22 +1175,60 @@ pub async fn install_curseforge_pack_from_file_with_bases(
                         None,
                         cancel_c.as_ref(),
                     )
-                    .await?;
-                let now_done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
-                emit_stage(
-                    &tx_c,
-                    format!("Скачивание файлов: {now_done} / {total_dl}"),
-                    now_done,
-                    total_dl.max(1),
-                );
-                Ok((job.kind, job.meta))
+                    .await
+                {
+                    Ok(()) => {
+                        let now_done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        emit_stage(
+                            &tx_c,
+                            format!("Скачивание файлов: {now_done} / {total_dl} · {filename}"),
+                            now_done,
+                            total_dl.max(1),
+                        );
+                        Ok(CfJobOutcome::Downloaded {
+                            kind: job.kind,
+                            meta: job.meta,
+                            used_modrinth_fallback: job.used_modrinth_fallback,
+                        })
+                    }
+                    Err(KosterError::Cancelled) => Err(KosterError::Cancelled),
+                    Err(err) => {
+                        warn!(
+                            file = %filename,
+                            url = %job.url,
+                            error = %err,
+                            "CurseForge modpack file download failed; preserving instance and queuing for manual pickup"
+                        );
+                        let now_done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        emit_stage(
+                            &tx_c,
+                            format!("Скачивание файлов: {now_done} / {total_dl} · {filename}"),
+                            now_done,
+                            total_dl.max(1),
+                        );
+                        Ok(CfJobOutcome::FallbackManual(job.manual_item))
+                    }
+                }
             });
         }
 
         let mut recorded_metas: Vec<(ContentKind, InstalledModMeta)> = Vec::new();
+        let mut modrinth_fallback_files = 0_usize;
         while let Some(res) = join_set.join_next().await {
             match res {
-                Ok(Ok(item)) => recorded_metas.push(item),
+                Ok(Ok(CfJobOutcome::Downloaded {
+                    kind,
+                    meta,
+                    used_modrinth_fallback,
+                })) => {
+                    if used_modrinth_fallback {
+                        modrinth_fallback_files += 1;
+                    }
+                    recorded_metas.push((kind, meta));
+                }
+                Ok(Ok(CfJobOutcome::FallbackManual(item))) => {
+                    pending_manual.push(item);
+                }
                 Ok(Err(err)) => {
                     join_set.abort_all();
                     return Err(err);
@@ -1096,6 +1242,13 @@ pub async fn install_curseforge_pack_from_file_with_bases(
 
         if cancel.is_some_and(LaunchCancelToken::is_cancelled) {
             return Err(KosterError::Cancelled);
+        }
+
+        let downloaded_files = recorded_metas.len();
+        if total_dl > 0 && downloaded_files == 0 && pending_manual.is_empty() {
+            return Err(KosterError::ArchiveError(
+                "Не удалось скачать ни одного файла модпака CurseForge".to_string(),
+            ));
         }
 
         // Persist metadata records cleanly in one blocking step
@@ -1135,7 +1288,7 @@ pub async fn install_curseforge_pack_from_file_with_bases(
 
         info!(
             instance = %instance_id,
-            downloaded = total_dl,
+            downloaded = downloaded_files,
             modrinth_fallback = modrinth_fallback_files,
             manual = pending_manual.len(),
             "Installed CurseForge modpack"
@@ -1143,7 +1296,7 @@ pub async fn install_curseforge_pack_from_file_with_bases(
 
         Ok(ModpackInstallOutcome {
             instance,
-            downloaded_files: total_dl as usize,
+            downloaded_files,
             modrinth_fallback_files,
             extracted_overrides,
             pending_manual,
@@ -1897,5 +2050,189 @@ mod tests {
         mr_stop.store(true, Ordering::SeqCst);
         cf_server.join().unwrap();
         mr_server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn curseforge_pack_preserves_downloaded_files_and_queues_failed_to_manual() {
+        let tmp = tempdir().unwrap();
+        let paths = KosterPaths::from_root(tmp.path().join("koster"));
+        paths.ensure_base_dirs().unwrap();
+        let mgr = InstanceManager::new(paths);
+
+        let ok_bytes = b"good-mod-binary-payload".to_vec();
+        let ok_sha1 = hex::encode(Sha1::digest(&ok_bytes));
+        let failed_sha1 = hex::encode(Sha1::digest(b"broken-mod-binary"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cf_base = format!("http://{addr}");
+        listener.set_nonblocking(true).unwrap();
+
+        let ok_bytes_srv = ok_bytes.clone();
+        let ok_sha1_srv = ok_sha1.clone();
+        let failed_sha1_srv = failed_sha1.clone();
+        let cf_base_srv = cf_base.clone();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0_u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+
+                        let (status, ctype, body): (&str, &str, Vec<u8>) =
+                            if method == "POST" && path == "/v1/mods/files" {
+                                let json = serde_json::json!({
+                                    "data": [
+                                        {
+                                            "id": 4001,
+                                            "modId": 1001,
+                                            "displayName": "OK Mod 1.0",
+                                            "fileName": "ok-mod.jar",
+                                            "downloadUrl": format!("{cf_base_srv}/dl/ok-mod.jar"),
+                                            "hashes": [{ "algo": 1, "value": ok_sha1_srv }]
+                                        },
+                                        {
+                                            "id": 4002,
+                                            "modId": 1002,
+                                            "displayName": "Flaky Mod 2.0",
+                                            "fileName": "flaky-mod.jar",
+                                            "downloadUrl": format!("{cf_base_srv}/dl/flaky-mod.jar"),
+                                            "hashes": [{ "algo": 1, "value": failed_sha1_srv }]
+                                        }
+                                    ]
+                                });
+                                ("200 OK", "application/json", json.to_string().into_bytes())
+                            } else if method == "POST" && path == "/v1/mods" {
+                                let json = serde_json::json!({
+                                    "data": [
+                                        {
+                                            "id": 1001,
+                                            "name": "OK Mod",
+                                            "slug": "ok-mod",
+                                            "classId": 6,
+                                            "links": { "websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/ok-mod" }
+                                        },
+                                        {
+                                            "id": 1002,
+                                            "name": "Flaky Mod",
+                                            "slug": "flaky-mod",
+                                            "classId": 6,
+                                            "links": { "websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/flaky-mod" }
+                                        }
+                                    ]
+                                });
+                                ("200 OK", "application/json", json.to_string().into_bytes())
+                            } else if path == "/dl/ok-mod.jar" {
+                                if method == "HEAD" {
+                                    ("405 Method Not Allowed", "text/plain", Vec::new())
+                                } else {
+                                    ("200 OK", "application/java-archive", ok_bytes_srv.clone())
+                                }
+                            } else if path == "/dl/flaky-mod.jar" {
+                                if method == "HEAD" {
+                                    ("405 Method Not Allowed", "text/plain", Vec::new())
+                                } else {
+                                    (
+                                        "500 Internal Server Error",
+                                        "text/plain",
+                                        b"upstream error".to_vec(),
+                                    )
+                                }
+                            } else {
+                                ("404 Not Found", "text/plain", Vec::new())
+                            };
+
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let manifest = serde_json::json!({
+            "minecraft": {
+                "version": "1.21.1",
+                "modLoaders": [{ "id": "neoforge-21.1.72", "primary": true }]
+            },
+            "name": "Resilient Pack",
+            "version": "1.0",
+            "overrides": "overrides",
+            "files": [
+                { "projectID": 1001, "fileID": 4001, "required": true },
+                { "projectID": 1002, "fileID": 4002, "required": true }
+            ]
+        });
+
+        let cf_zip = tmp.path().join("resilient.zip");
+        write_zip_entries(
+            &cf_zip,
+            &[
+                ("manifest.json", manifest.to_string().as_bytes()),
+                ("overrides/options.txt", b"fov:0.0\n"),
+            ],
+        );
+
+        let http = HttpClient::new(&ProxyConfig::None, &MirrorConfig::default()).unwrap();
+        let cfg = AppConfig::default();
+
+        let outcome = install_curseforge_pack_from_file_with_bases(
+            &http,
+            &cf_base,
+            &cf_base,
+            "fake-key",
+            &cfg,
+            &mgr,
+            &cf_zip,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Instance must be preserved with OK Mod + overrides, while Flaky Mod lands in pending_manual
+        assert!(mgr.get(&outcome.instance.id).is_ok());
+        assert_eq!(outcome.downloaded_files, 1);
+        assert_eq!(outcome.extracted_overrides, 1);
+        assert_eq!(outcome.pending_manual.len(), 1);
+        assert_eq!(outcome.pending_manual[0].file_name, "flaky-mod.jar");
+        assert_eq!(outcome.pending_manual[0].mod_name, "Flaky Mod");
+        assert_eq!(
+            outcome.pending_manual[0].expected_sha1.as_deref(),
+            Some(failed_sha1.as_str())
+        );
+        assert_eq!(
+            outcome.pending_manual[0].website_url,
+            "https://www.curseforge.com/minecraft/mc-mods/flaky-mod/files/4002"
+        );
+
+        let game_dir = mgr.game_dir(&outcome.instance.id).unwrap();
+        assert_eq!(fs::read(game_dir.join("mods/ok-mod.jar")).unwrap(), ok_bytes);
+        assert_eq!(
+            fs::read_to_string(game_dir.join("options.txt")).unwrap(),
+            "fov:0.0\n"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 }
