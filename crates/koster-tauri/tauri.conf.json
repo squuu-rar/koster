@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Koster",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "gg.koster.launcher",
   "build": {
     "beforeDevCommand": "npm --prefix ../ui run dev",
@@ -31,6 +31,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "category": "Game",
     "shortDescription": "Koster — быстрый кроссплатформенный лаунчер Minecraft",
     "longDescription": "Быстрый кроссплатформенный лаунчер Minecraft: Java Edition с автооптимизацией под железо, каталогом модов и встроенной P2P-игрой с друзьями.",
@@ -41,5 +42,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIzQ0UxNzMyNjhGQ0NCMzIKUldReXkveG9NaGZPc3hZa0RYcThwUFdScWp4VnMvTWE0d0VVam80ZnpiYUNaSVJHby85bG1RMU8K",
+      "endpoints": [
+        "https://github.com/squuu-rar/koster/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

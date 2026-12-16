@@ -12,6 +12,7 @@ import {
   CreateInstanceModal,
   ImportWizardModal,
   ManualDownloadsModal,
+  RestrictedModpackModal,
 } from "./components/Modals";
 import { SettingsView } from "./components/SettingsView";
 import { SkinModal } from "./components/SkinModal";
@@ -21,6 +22,8 @@ import type {
   ActiveModInstall,
   ActiveModpackInstall,
   AppConfig,
+  AppUpdateInfo,
+  AppUpdateProgressEvent,
   ContentKind,
   DrawerTab,
   HardwareProfile,
@@ -34,6 +37,7 @@ import type {
   ModSource,
   ModUpdateCandidate,
   ModpackInstallEvent,
+  ModpackRestrictedEvent,
   P2pLanDetectedEvent,
   P2pSyncProgressEvent,
   P2pUiState,
@@ -117,6 +121,14 @@ export default function App() {
     instanceName: string;
     items: ManualDownloadItem[];
   } | null>(null);
+  const [restrictedModpack, setRestrictedModpack] = useState<ModpackRestrictedEvent | null>(null);
+
+  // Native self-updater state
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const [appUpdateChecking, setAppUpdateChecking] = useState(false);
+  const [appUpdateBusy, setAppUpdateBusy] = useState(false);
+  const [appUpdateProgress, setAppUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
+  const [appUpdateStatusMsg, setAppUpdateStatusMsg] = useState<string | null>(null);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -242,7 +254,9 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (skinModalAccountId) {
+      if (restrictedModpack) {
+        setRestrictedModpack(null);
+      } else if (skinModalAccountId) {
         setSkinModalAccountId(null);
       } else if (showCreateModal) {
         setShowCreateModal(false);
@@ -254,7 +268,58 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [skinModalAccountId, showCreateModal, importModalTab, drawerTab]);
+  }, [restrictedModpack, skinModalAccountId, showCreateModal, importModalTab, drawerTab]);
+
+  const handleCheckAppUpdate = useCallback(
+    async (manual = false) => {
+      setAppUpdateChecking(true);
+      if (manual) setAppUpdateStatusMsg(null);
+      try {
+        const info = await api.checkAppUpdate();
+        setAppUpdate(info);
+        if (manual) {
+          if (info.update_available && info.latest_version) {
+            setAppUpdateStatusMsg(null);
+            pushToast("info", `Доступно обновление Костёр v${info.latest_version}`);
+          } else {
+            setAppUpdateStatusMsg(null);
+            pushToast("success", `Установлена последняя версия (v${info.current_version})`);
+          }
+        }
+      } catch (err) {
+        if (manual) {
+          const msg = String(err);
+          setAppUpdateStatusMsg(msg);
+          pushToast("error", msg);
+        }
+      } finally {
+        setAppUpdateChecking(false);
+      }
+    },
+    [pushToast]
+  );
+
+  const handleInstallAppUpdate = useCallback(async () => {
+    setAppUpdateBusy(true);
+    setAppUpdateProgress({ downloaded_bytes: 0, total_bytes: null, phase: "downloading" });
+    try {
+      await api.installAppUpdate();
+      pushToast("success", "Обновление установлено — перезапуск Костра…");
+    } catch (err) {
+      setAppUpdateBusy(false);
+      setAppUpdateProgress(null);
+      pushToast("error", String(err));
+    }
+  }, [pushToast]);
+
+  // Silent background check for app updates 4 seconds after launch
+  useEffect(() => {
+    if (!bootLoaded) return;
+    const timer = window.setTimeout(() => {
+      void handleCheckAppUpdate(false);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [bootLoaded, handleCheckAppUpdate]);
 
   // Tauri streaming event subscriptions
   useEffect(() => {
@@ -462,6 +527,19 @@ export default function App() {
       unlisteners.push(
         await listen<P2pSyncProgressEvent>("koster://p2p-sync-progress", ({ payload }) => {
           setP2pSyncProgress(payload);
+        })
+      );
+
+      unlisteners.push(
+        await listen<AppUpdateProgressEvent>("koster://app-update-progress", ({ payload }) => {
+          setAppUpdateProgress(payload);
+        })
+      );
+
+      unlisteners.push(
+        await listen<ModpackRestrictedEvent>("koster://modpack-restricted", ({ payload }) => {
+          setActiveModpackInstall(null);
+          setRestrictedModpack(payload);
         })
       );
     };
@@ -802,6 +880,10 @@ export default function App() {
           isGameRunning={launchState.status === "running"}
           isPreparing={launchState.status === "preparing"}
           p2pStatus={p2pState.host ? "host" : p2pState.client ? "client" : "idle"}
+          appUpdate={appUpdate}
+          appUpdateBusy={appUpdateBusy}
+          appUpdateProgress={appUpdateProgress}
+          onInstallAppUpdate={() => void handleInstallAppUpdate()}
           accounts={accounts}
           activeAccount={activeAccount}
           hasMicrosoftClientId={hasMsClientId}
@@ -922,6 +1004,13 @@ export default function App() {
           hardware={hardware}
           selectedInstance={selectedInstance}
           bgRev={bgRev}
+          appUpdate={appUpdate}
+          appUpdateChecking={appUpdateChecking}
+          appUpdateBusy={appUpdateBusy}
+          appUpdateProgress={appUpdateProgress}
+          appUpdateStatusMsg={appUpdateStatusMsg}
+          onCheckAppUpdate={handleCheckAppUpdate}
+          onInstallAppUpdate={() => void handleInstallAppUpdate()}
           onConfigUpdated={(cfg, bumpBg) => {
             setConfig(cfg);
             if (bumpBg) setBgRev((r) => r + 1);
@@ -988,6 +1077,19 @@ export default function App() {
           }
           onClose={() => setManualModal(null)}
           onRefreshInstances={() => refreshInstances()}
+          onToast={pushToast}
+        />
+      )}
+
+      {restrictedModpack && (
+        <RestrictedModpackModal
+          title={restrictedModpack.title}
+          websiteUrl={restrictedModpack.website_url}
+          hintName={restrictedModpack.hint_name}
+          onClose={() => setRestrictedModpack(null)}
+          onInstallLocalArchive={(archivePath, customName) =>
+            void handleInstallLocalModpack(archivePath, customName)
+          }
           onToast={pushToast}
         />
       )}

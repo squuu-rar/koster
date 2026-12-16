@@ -1102,3 +1102,141 @@ export function ManualDownloadsModal({
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// 4. Restricted CurseForge Modpack Modal (`downloadUrl: null`)
+// ---------------------------------------------------------------------------
+
+interface RestrictedModpackModalProps {
+  title: string;
+  websiteUrl: string;
+  hintName: string;
+  onClose: () => void;
+  onInstallLocalArchive: (path: string, customName: string) => void;
+  onToast: (tone: "info" | "success" | "error", text: string) => void;
+}
+
+export function RestrictedModpackModal({
+  title,
+  websiteUrl,
+  hintName,
+  onClose,
+  onInstallLocalArchive,
+  onToast,
+}: RestrictedModpackModalProps) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  const handleOpenPage = async () => {
+    try {
+      await openExternalUrl(websiteUrl);
+      setNote(
+        "Страница открыта в браузере. Сохраните архив модпака в «Загрузки» и нажмите «Подхватить из Загрузок и установить»."
+      );
+    } catch (err) {
+      setNote(`Не удалось открыть ссылку: ${String(err)}`);
+    }
+  };
+
+  const handlePickupFromDownloads = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const foundPath = await api.findDownloadedModpack(hintName || title);
+      if (foundPath) {
+        onToast("success", `Найден скачанный архив модпака — начинаю установку «${title}»`);
+        onClose();
+        onInstallLocalArchive(foundPath, title);
+      } else {
+        setNote(
+          "Архив модпака пока не найден в «Загрузках». Дождитесь окончания скачивания .zip в браузере или выберите файл вручную."
+        );
+      }
+    } catch (err) {
+      setNote(`Ошибка поиска в Загрузках: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickManually = async () => {
+    const picked = await pickArchiveFile("Выберите скачанный архив модпака (.zip или .mrpack)", [
+      "zip",
+      "mrpack",
+    ]);
+    if (!picked) return;
+    onClose();
+    onInstallLocalArchive(picked, title);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="w-full max-w-[min(560px,94vw)] rounded-[22px] glass-popover p-5 flex flex-col gap-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0 mt-0.5">
+              <AlertTriangle className="w-5 h-5 text-amber-300" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-white leading-snug">
+                Автор запретил автоскачивание архива модпака
+              </h2>
+              <div className="mt-1 inline-flex items-center px-2 py-0.5 rounded-lg bg-white/[0.08] border border-white/12 text-xs font-semibold text-amber-200 max-w-full truncate">
+                {title}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-300 leading-relaxed">
+          Скачайте небольшой <code className="text-amber-200">.zip</code>-архив модпака в браузере, затем нажмите{" "}
+          <strong>«Подхватить из Загрузок и установить»</strong> — Костёр сам создаст сборку и скачает все моды.
+        </p>
+
+        {note && (
+          <div className="rounded-xl bg-amber-500/14 border border-amber-400/35 px-3.5 py-2.5 text-xs text-amber-100 leading-relaxed">
+            {note}
+          </div>
+        )}
+
+        <div className="flex flex-col gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => void handleOpenPage()}
+            className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            <ExternalLink className="w-4 h-4" />
+            Открыть страницу скачивания ↗
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handlePickupFromDownloads()}
+            className="w-full py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            {busy ? "Поиск в Загрузках…" : "Подхватить из Загрузок и установить"}
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handlePickManually()}
+            className="w-full py-2 px-4 rounded-xl bg-white/[0.08] hover:bg-white/14 border border-white/12 text-slate-100 font-semibold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            <FolderOpen className="w-4 h-4" />
+            Выбрать .zip / .mrpack вручную…
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -68,13 +68,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           KOSTER_CURSEFORGE_API_KEY: ${{ secrets.KOSTER_CURSEFORGE_API_KEY }}
           KOSTER_MICROSOFT_CLIENT_ID: ${{ secrets.KOSTER_MICROSOFT_CLIENT_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/koster-tauri
           tagName: v__VERSION__
           releaseName: Koster v__VERSION__
           releaseBody: |
             Релизная сборка **Костёр (Koster)** для Linux, Windows и macOS.
-            Установщики и портативные пакеты прикреплены ниже.
+            Установщики, портативные пакеты и манифест автообновления (`latest.json`) прикреплены ниже.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

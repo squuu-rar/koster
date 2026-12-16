@@ -5,6 +5,7 @@ import type {
   Account,
   AccountSkinInfo,
   AppConfig,
+  AppUpdateInfo,
   BackgroundConfig,
   BootstrapState,
   CatalogCategory,
@@ -302,6 +303,12 @@ export const api = {
       pending,
       extraDir: extraDir ?? null,
     }),
+  findDownloadedModpack: (hintName: string) =>
+    invoke<string | null>("find_downloaded_modpack_cmd", { hintName }),
+
+  // ---- Native App Self-Updater ----
+  checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update_cmd"),
+  installAppUpdate: () => invoke<void>("install_app_update_cmd"),
 
   // ---- Accounts & Skins ----
   listAccounts: () => invoke<Account[]>("list_accounts_cmd"),

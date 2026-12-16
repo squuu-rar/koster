@@ -17,6 +17,9 @@ koster-p2p = { path = "../koster-p2p" }
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = { version = "2.9", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-opener = "2.7"
+tauri-plugin-updater = "2.14"
+tauri-plugin-process = "2.4"
+directories.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

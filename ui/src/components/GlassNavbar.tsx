@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowUpCircle,
   Check,
   ChevronDown,
   Compass,
@@ -11,6 +12,7 @@ import {
   Layers,
   Loader2,
   Minus,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Shirt,
@@ -26,6 +28,8 @@ import type {
   Account,
   ActiveModInstall,
   ActiveModpackInstall,
+  AppUpdateInfo,
+  AppUpdateProgressEvent,
   MicrosoftDeviceCode,
   TopTab,
 } from "../types";
@@ -38,6 +42,10 @@ interface GlassNavbarProps {
   isGameRunning: boolean;
   isPreparing: boolean;
   p2pStatus: "idle" | "host" | "client";
+  appUpdate: AppUpdateInfo | null;
+  appUpdateBusy: boolean;
+  appUpdateProgress: AppUpdateProgressEvent | null;
+  onInstallAppUpdate: () => void;
   accounts: Account[];
   activeAccount: Account | null;
   hasMicrosoftClientId: boolean;
@@ -59,6 +67,10 @@ export function GlassNavbar({
   isGameRunning,
   isPreparing,
   p2pStatus,
+  appUpdate,
+  appUpdateBusy,
+  appUpdateProgress,
+  onInstallAppUpdate,
   accounts,
   activeAccount,
   hasMicrosoftClientId,
@@ -75,6 +87,7 @@ export function GlassNavbar({
 }: GlassNavbarProps) {
   const [accountsOpen, setAccountsOpen] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [accTab, setAccTab] = useState<"list" | "microsoft" | "elyby" | "offline">("list");
 
   // Offline add form
@@ -98,6 +111,7 @@ export function GlassNavbar({
 
   const accRef = useRef<HTMLDivElement>(null);
   const dlRef = useRef<HTMLDivElement>(null);
+  const updateRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -106,6 +120,9 @@ export function GlassNavbar({
       }
       if (dlRef.current && !dlRef.current.contains(e.target as Node)) {
         setDownloadsOpen(false);
+      }
+      if (updateRef.current && !updateRef.current.contains(e.target as Node)) {
+        setUpdateOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocClick);
@@ -361,8 +378,129 @@ export function GlassNavbar({
         })}
       </nav>
 
-      {/* Right: Downloads Capsule (active only) + Clean Profile Pill + Minimal Window Controls */}
+      {/* Right: App Update Pill + Downloads Capsule + Clean Profile Pill + Minimal Window Controls */}
       <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+        {appUpdate?.update_available && appUpdate.latest_version && (
+          <div ref={updateRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setUpdateOpen((v) => !v)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-xs font-bold shadow-[0_0_16px_rgba(16,185,129,0.28)] transition cursor-pointer whitespace-nowrap"
+              title={`Доступно обновление Костёр v${appUpdate.latest_version}`}
+            >
+              {appUpdateBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-300" />
+              ) : (
+                <ArrowUpCircle className="w-3.5 h-3.5 text-emerald-300" />
+              )}
+              <span>↑ v{appUpdate.latest_version}</span>
+            </button>
+
+            {updateOpen && (
+              <div className="absolute right-0 mt-2.5 w-80 max-w-[92vw] rounded-2xl glass-popover p-3.5 space-y-3 z-50">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-emerald-300">
+                      Доступно обновление v{appUpdate.latest_version}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Установлена версия v{appUpdate.current_version}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateOpen(false)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {appUpdate.notes && (
+                  <div className="max-h-36 overflow-y-auto rounded-xl bg-black/35 border border-white/10 p-2.5 text-[11px] text-slate-200 whitespace-pre-wrap leading-relaxed">
+                    {appUpdate.notes}
+                  </div>
+                )}
+
+                {appUpdateBusy && appUpdateProgress && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-emerald-200">
+                      <span>
+                        {appUpdateProgress.phase === "installing"
+                          ? "Установка и перезапуск…"
+                          : "Скачивание обновления…"}
+                      </span>
+                      <span className="font-mono">
+                        {appUpdateProgress.total_bytes && appUpdateProgress.total_bytes > 0
+                          ? `${Math.min(
+                              100,
+                              Math.round(
+                                (appUpdateProgress.downloaded_bytes /
+                                  appUpdateProgress.total_bytes) *
+                                  100
+                              )
+                            )}% · ${formatBytes(appUpdateProgress.downloaded_bytes)}`
+                          : formatBytes(appUpdateProgress.downloaded_bytes)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-emerald-400 to-teal-400 transition-all"
+                        style={{
+                          width: `${
+                            appUpdateProgress.phase === "installing"
+                              ? 100
+                              : appUpdateProgress.total_bytes && appUpdateProgress.total_bytes > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (appUpdateProgress.downloaded_bytes /
+                                      appUpdateProgress.total_bytes) *
+                                      100
+                                  )
+                                )
+                              : 18
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {appUpdate.in_place_supported ? (
+                  <button
+                    type="button"
+                    disabled={appUpdateBusy}
+                    onClick={onInstallAppUpdate}
+                    className="w-full py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    {appUpdateBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{appUpdateBusy ? "Обновление…" : "Обновить и перезапустить"}</span>
+                  </button>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      Для локальной сборки Linux скачайте свежий пакет со страницы релиза GitHub.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void openExternalUrl(appUpdate.release_page_url)}
+                      className="w-full py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Открыть релиз v{appUpdate.latest_version} ↗</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {totalActiveDownloads > 0 && (
           <div ref={dlRef} className="relative">
             <button

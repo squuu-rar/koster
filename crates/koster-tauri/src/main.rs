@@ -20,6 +20,8 @@ fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             if let (Some(win), Some(icon)) = (
                 app.get_webview_window("main"),
@@ -88,6 +90,7 @@ fn main() {
             commands::install_local_modpack_cmd,
             commands::cancel_modpack_install_cmd,
             commands::pickup_manual_downloads_cmd,
+            commands::find_downloaded_modpack_cmd,
             // Accounts & Skins
             commands::list_accounts_cmd,
             commands::add_offline_account_cmd,
@@ -119,6 +122,9 @@ fn main() {
             commands::p2p_disconnect_client_cmd,
             commands::p2p_compare_mods_cmd,
             commands::p2p_install_missing_mods_cmd,
+            // Native App Self-Updater
+            commands::check_app_update_cmd,
+            commands::install_app_update_cmd,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

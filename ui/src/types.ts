@@ -593,6 +593,30 @@ export interface P2pModSyncInstallResult {
   restricted: ManualDownloadItem[];
 }
 
+// ---- Native Self-Updater & Restricted Modpack Pickup ----
+
+export interface AppUpdateInfo {
+  current_version: string;
+  update_available: boolean;
+  latest_version: string | null;
+  notes: string | null;
+  published_at: string | null;
+  in_place_supported: boolean;
+  release_page_url: string;
+}
+
+export interface AppUpdateProgressEvent {
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  phase: "downloading" | "installing" | string;
+}
+
+export interface ModpackRestrictedEvent {
+  title: string;
+  website_url: string;
+  hint_name: string;
+}
+
 export type TopTab = "instances" | "catalog" | "friends" | "console" | "settings";
 export type DrawerTab = "content" | "worlds" | "optimization" | "settings";
 

@@ -679,10 +679,12 @@ impl HttpClient {
         let target_url = self.rewrite_url(url);
 
         // Probe for HTTP Range support so files >= 256 KiB download across up to 8 parallel HTTP/1.1 connections.
-        if let Some(total_len) = self.probe_range_support(&target_url, cancel).await? {
+        if let Some((resolved_url, total_len)) =
+            self.probe_range_support(&target_url, cancel).await?
+        {
             match self
                 .download_file_ranged(
-                    &target_url,
+                    &resolved_url,
                     dest,
                     total_len,
                     expected_hash,
@@ -695,6 +697,7 @@ impl HttpClient {
                 Err(RangedDownloadOutcome::FallbackToStream) => {
                     debug!(
                         url = %target_url,
+                        resolved_url = %resolved_url,
                         "Server did not honor HTTP 206 Range request; falling back to single-stream download"
                     );
                 }
@@ -829,11 +832,14 @@ impl HttpClient {
 
     /// Probes `target_url` with a short HTTP/1.1 `HEAD` request to check if `Accept-Ranges: bytes`
     /// and `Content-Length >= 256 KiB` are advertised for parallel multi-segment downloading.
+    ///
+    /// Returns the final resolved URL after any HTTP redirects together with the byte length so
+    /// subsequent `Range` segment requests hit the final CDN host directly.
     async fn probe_range_support(
         &self,
         target_url: &str,
         cancel: Option<&LaunchCancelToken>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(String, u64)>> {
         if cancel.is_some_and(LaunchCancelToken::is_cancelled) {
             return Err(KosterError::Cancelled);
         }
@@ -881,8 +887,9 @@ impl HttpClient {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .or_else(|| resp.content_length());
 
+        let resolved_url = resp.url().to_string();
         match content_len {
-            Some(len) if len >= RANGED_MIN_BYTES => Ok(Some(len)),
+            Some(len) if len >= RANGED_MIN_BYTES => Ok(Some((resolved_url, len))),
             _ => Ok(None),
         }
     }
@@ -1091,7 +1098,16 @@ async fn download_range_segment(
         let response = match send_res {
             Ok(resp) => {
                 let status = resp.status();
-                if status == StatusCode::OK {
+                if matches!(
+                    status,
+                    StatusCode::OK
+                        | StatusCode::BAD_REQUEST
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::RANGE_NOT_SATISFIABLE
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
                     return Err(RangedDownloadOutcome::FallbackToStream);
                 }
                 if is_retryable_status(status) {
@@ -1766,6 +1782,152 @@ mod tests {
         );
         assert!(monotonic_ok.load(Ordering::SeqCst));
         assert_eq!(max_seen.load(Ordering::SeqCst), payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn download_file_ranged_follows_redirect_before_range_segments() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..600_000_usize)
+                .map(|i| ((i * 29 + 7) % 251) as u8)
+                .collect(),
+        );
+        let expected_sha1 = ExpectedHash::sha1(hex::encode(Sha1::digest(&*payload)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let final_range_206s = Arc::new(AtomicUsize::new(0));
+        let redirect_range_404s = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let final_rc = Arc::clone(&final_range_206s);
+        let redir_rc = Arc::clone(&redirect_range_404s);
+        let payload_srv = Arc::clone(&payload);
+
+        let server = std::thread::spawn(move || {
+            let mut worker_handles = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let p = Arc::clone(&payload_srv);
+                        let frc = Arc::clone(&final_rc);
+                        let rrc = Arc::clone(&redir_rc);
+                        worker_handles.push(std::thread::spawn(move || {
+                            let mut buf = [0_u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+
+                            let range_line = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| l.split_once(':'))
+                                .map(|(_, v)| v.trim().to_string());
+
+                            if path == "/redirect" {
+                                if method == "HEAD" {
+                                    let resp = format!(
+                                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    return;
+                                }
+                                if method == "GET" && range_line.is_some() {
+                                    // Mimic edge.forgecdn.net returning 404 on Range requests before redirect
+                                    rrc.fetch_add(1, Ordering::SeqCst);
+                                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    return;
+                                }
+                            }
+
+                            if path == "/final" {
+                                if method == "HEAD" {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        p.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    return;
+                                }
+                                if method == "GET"
+                                    && let Some(val) = range_line
+                                    && let Some(spec) = val.strip_prefix("bytes=")
+                                    && let Some((s, e)) = spec.split_once('-')
+                                    && let (Ok(start), Ok(end)) =
+                                        (s.trim().parse::<usize>(), e.trim().parse::<usize>())
+                                    && start <= end
+                                    && end < p.len()
+                                {
+                                    frc.fetch_add(1, Ordering::SeqCst);
+                                    let slice = &p[start..=end];
+                                    let header = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        p.len(),
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(header.as_bytes());
+                                    let _ = stream.write_all(slice);
+                                    let _ = stream.flush();
+                                    return;
+                                }
+                            }
+
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in worker_handles {
+                let _ = h.join();
+            }
+        });
+
+        let client = HttpClient::new(&ProxyConfig::None, &MirrorConfig::default()).unwrap();
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("redirected-shader.zip");
+        let url = format!("http://{addr}/redirect");
+
+        client
+            .download_file(&url, &dest, Some(&expected_sha1), None)
+            .await
+            .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), *payload);
+        assert_eq!(
+            redirect_range_404s.load(Ordering::SeqCst),
+            0,
+            "Range requests must target /final directly, never /redirect"
+        );
+        assert!(
+            final_range_206s.load(Ordering::SeqCst) > 1,
+            "Expected multiple parallel Range requests against /final, got {}",
+            final_range_206s.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

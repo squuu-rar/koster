@@ -37,7 +37,7 @@ pub fn is_predominantly_cyrillic(text: &str) -> bool {
 
 fn cache_path_for(paths: &KosterPaths, kind: &str, text: &str) -> PathBuf {
     let mut hasher = Sha256::new();
-    hasher.update(b"v1:ru:");
+    hasher.update(b"v2:ru:");
     hasher.update(kind.as_bytes());
     hasher.update(b":");
     hasher.update(text.as_bytes());
@@ -268,11 +268,196 @@ pub async fn translate_markdown_to_ru_with_base(
         chunk_start = chunk_end;
     }
 
-    let result = output_lines.join("\n");
+    let result = normalize_translated_markdown(&output_lines.join("\n"));
     if any_translated {
         write_cache(cache_path, result.clone()).await;
     }
     Ok(result)
+}
+
+/// Cleans common machine-translation artifacts around Markdown `**bold**` markers
+/// (`** text **` -> `**text**`, `слово:** **8 ГБ+` -> `слово: **8 ГБ+**`),
+/// leaving fenced code blocks, inline code spans, and list bullets (`* item`) intact.
+pub fn normalize_translated_markdown(md: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence: Option<char> = None;
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(fence_ch) = in_fence {
+            let marker: String = std::iter::repeat_n(fence_ch, 3).collect();
+            if trimmed.starts_with(&marker) {
+                in_fence = None;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        } else if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            out_lines.push(line.to_string());
+            continue;
+        } else if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        out_lines.push(normalize_translated_line(line));
+    }
+
+    out_lines.join("\n")
+}
+
+fn normalize_translated_line(line: &str) -> String {
+    if !line.contains("**") {
+        return line.to_string();
+    }
+
+    // Protect inline code spans (`...`) so `**` inside code is untouched
+    let mut segments: Vec<(bool, String)> = Vec::new(); // (is_code, text)
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        if start > 0 {
+            segments.push((false, rest[..start].to_string()));
+        }
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('`') {
+            segments.push((true, rest[start..=start + 1 + end].to_string()));
+            rest = &after[end + 1..];
+        } else {
+            segments.push((false, rest[start..].to_string()));
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        segments.push((false, rest.to_string()));
+    }
+
+    let mut rebuilt = String::with_capacity(line.len());
+    for (is_code, text) in segments {
+        if is_code {
+            rebuilt.push_str(&text);
+        } else {
+            rebuilt.push_str(&fix_bold_markers_in_plain_segment(&text));
+        }
+    }
+    rebuilt
+}
+
+fn fix_bold_markers_in_plain_segment(segment: &str) -> String {
+    if !segment.contains("**") {
+        return segment.to_string();
+    }
+
+    // Step 1: Repair shifted colon-bold artifacts like `слово:** **8 ГБ+` or `слово:** **8 ГБ+**`
+    let mut work = segment.to_string();
+    let mut search_from = 0;
+    while let Some(rel) = work[search_from..].find(":**") {
+        let colon_pos = search_from + rel;
+        let prefix = &work[..colon_pos];
+        let prefix_bold_count = prefix.matches("**").count();
+        let after_marker = &work[colon_pos + 3..];
+        let ws_len = after_marker.len() - after_marker.trim_start_matches(' ').len();
+
+        // Only repair when `:**` has NO matching opening `**` before it and is followed by ` **`
+        if prefix_bold_count.is_multiple_of(2)
+            && ws_len > 0
+            && after_marker[ws_len..].starts_with("**")
+        {
+            let tail_after_second = &after_marker[ws_len + 2..];
+            let tail_bold_count = tail_after_second.matches("**").count();
+            let mut replacement = format!(": **{}", tail_after_second.trim_start_matches(' '));
+            // If there is no closing `**` after the second marker, close bold cleanly at end of phrase
+            if tail_bold_count == 0 {
+                let trimmed_end = replacement.trim_end();
+                let trailing_ws = &replacement[trimmed_end.len()..];
+                let (core, punct) = if let Some(last) = trimmed_end.chars().last()
+                    && matches!(last, '.' | ',' | ';' | '!' | '?')
+                {
+                    let cut = trimmed_end.len() - last.len_utf8();
+                    (&trimmed_end[..cut], &trimmed_end[cut..])
+                } else {
+                    (trimmed_end, "")
+                };
+                replacement = format!("{core}**{punct}{trailing_ws}");
+            }
+            work.replace_range(colon_pos.., &replacement);
+            search_from = colon_pos + 4;
+        } else {
+            search_from = colon_pos + 3;
+        }
+    }
+
+    // Step 2: Trim stray inner spaces inside valid `**...**` pairs without gluing adjacent words
+    let mut positions: Vec<usize> = Vec::new();
+    let bytes = work.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            // Skip `***` triple markers to avoid mangling bold+italic
+            if i + 2 < bytes.len() && bytes[i + 2] == b'*' {
+                while i < bytes.len() && bytes[i] == b'*' {
+                    i += 1;
+                }
+                continue;
+            }
+            positions.push(i);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    if positions.len() < 2 {
+        return work;
+    }
+
+    let mut out = String::with_capacity(work.len());
+    let mut cursor = 0;
+    let mut pair_idx = 0;
+
+    while pair_idx + 1 < positions.len() {
+        let open = positions[pair_idx];
+        let close = positions[pair_idx + 1];
+        let before = &work[cursor..open];
+        let inner = &work[open + 2..close];
+        let inner_trimmed = inner.trim_matches(' ');
+
+        if inner_trimmed.is_empty() {
+            // Leave degenerate whitespace-only pairs untouched
+            out.push_str(before);
+            out.push_str(&work[open..close + 2]);
+            cursor = close + 2;
+            pair_idx += 2;
+            continue;
+        }
+
+        let had_leading_space = inner.starts_with(' ');
+        let had_trailing_space = inner.ends_with(' ');
+
+        out.push_str(before);
+        if had_leading_space && !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\t') {
+            out.push(' ');
+        }
+        out.push_str("**");
+        out.push_str(inner_trimmed);
+        out.push_str("**");
+
+        let after_slice = &work[close + 2..];
+        if had_trailing_space
+            && let Some(next_ch) = after_slice.chars().next()
+            && !next_ch.is_whitespace()
+            && !matches!(next_ch, '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']')
+        {
+            out.push(' ');
+        }
+
+        cursor = close + 2;
+        pair_idx += 2;
+    }
+
+    out.push_str(&work[cursor..]);
+    out
 }
 
 async fn translate_possibly_overlong(
@@ -799,5 +984,30 @@ int fps = 999;
             spaceless_chunks.iter().any(|c| c.contains("XPH0X")),
             "XPH0X must stay intact in a single chunk even without spaces"
         );
+    }
+
+    #[test]
+    fn normalize_translated_markdown_fixes_bold_artifacts_and_preserves_lists_and_code() {
+        let input = [
+            "Рекомендуется ** 8 ГБ+ ** ОЗУ и** быстрый SSD **.",
+            "Память:** **8 ГБ+",
+            "* Обычный пункт списка с ** жирным текстом **",
+            "- **Ключ:** **Значение**",
+            "Код `** не трогать **` должен остаться прежним",
+            "```",
+            "Память:** **8 ГБ+ и ** внутри кода **",
+            "```",
+        ]
+        .join("\n");
+
+        let out = normalize_translated_markdown(&input);
+        let lines: Vec<&str> = out.lines().collect();
+
+        assert_eq!(lines[0], "Рекомендуется **8 ГБ+** ОЗУ и **быстрый SSD**.");
+        assert_eq!(lines[1], "Память: **8 ГБ+**");
+        assert_eq!(lines[2], "* Обычный пункт списка с **жирным текстом**");
+        assert_eq!(lines[3], "- **Ключ:** **Значение**");
+        assert_eq!(lines[4], "Код `** не трогать **` должен остаться прежним");
+        assert_eq!(lines[6], "Память:** **8 ГБ+ и ** внутри кода **");
     }
 }

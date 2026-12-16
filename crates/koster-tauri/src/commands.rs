@@ -1931,8 +1931,10 @@ pub async fn install_catalog_modpack_cmd(
     tokio::spawn(async move {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ModpackInstallEvent>(64);
         let tx_done = tx.clone();
+        let app_worker = app.clone();
 
         let worker = tokio::spawn(async move {
+            let hint_name = input.title.clone();
             let res = install_modpack_from_catalog(
                 &http,
                 &config,
@@ -1951,12 +1953,34 @@ pub async fn install_catalog_modpack_cmd(
             )
             .await;
 
-            let ev = match res {
-                Ok(outcome) => ModpackInstallEvent::Finished(Box::new(outcome)),
-                Err(KosterError::Cancelled) => ModpackInstallEvent::Cancelled,
-                Err(err) => ModpackInstallEvent::Failed(err.to_string()),
-            };
-            let _ = tx_done.send(ev).await;
+            match res {
+                Ok(outcome) => {
+                    let _ = tx_done
+                        .send(ModpackInstallEvent::Finished(Box::new(outcome)))
+                        .await;
+                }
+                Err(KosterError::Cancelled) => {
+                    let _ = tx_done.send(ModpackInstallEvent::Cancelled).await;
+                }
+                Err(KosterError::ModDistributionRestricted {
+                    mod_name,
+                    website_url,
+                }) => {
+                    let _ = app_worker.emit(
+                        "koster://modpack-restricted",
+                        ModpackRestrictedEvent {
+                            title: mod_name,
+                            website_url,
+                            hint_name,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let _ = tx_done
+                        .send(ModpackInstallEvent::Failed(err.to_string()))
+                        .await;
+                }
+            }
         });
 
         while let Some(ev) = rx.recv().await {
@@ -3149,4 +3173,236 @@ pub async fn p2p_install_missing_mods_cmd(
     }
 
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Restricted Modpack Pickup & Native Self-Updater
+// ---------------------------------------------------------------------------
+
+const RELEASE_PAGE_URL: &str = "https://github.com/squuu-rar/koster/releases/latest";
+const MAX_MODPACK_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModpackRestrictedEvent {
+    pub title: String,
+    pub website_url: String,
+    pub hint_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub update_available: bool,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub published_at: Option<String>,
+    pub in_place_supported: bool,
+    pub release_page_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppUpdateProgressEvent {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub phase: String,
+}
+
+fn is_in_place_update_supported() -> bool {
+    cfg!(target_os = "windows")
+        || cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some())
+}
+
+#[tauri::command]
+pub async fn find_downloaded_modpack_cmd(hint_name: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || find_downloaded_modpack_blocking(&hint_name))
+        .await
+        .map_err(|e| format!("Сбой фоновой задачи поиска модпака: {e}"))
+}
+
+fn find_downloaded_modpack_blocking(hint_name: &str) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        if let Some(dl) = user_dirs.download_dir() {
+            dirs.push(dl.to_path_buf());
+        }
+        let fallback = user_dirs.home_dir().join("Downloads");
+        if !dirs.iter().any(|d| d == &fallback) {
+            dirs.push(fallback);
+        }
+    }
+
+    let hint_words: Vec<String> = hint_name
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.chars().count() >= 4)
+        .collect();
+
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(30 * 60);
+    let recent_fallback_age = std::time::Duration::from_secs(5 * 60);
+
+    let mut best_hint_match: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut best_recent: Option<(std::time::SystemTime, PathBuf)> = None;
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MODPACK_ARCHIVE_BYTES {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("zip") && !ext.eq_ignore_ascii_case("mrpack") {
+                continue;
+            }
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(mtime) else {
+                continue;
+            };
+            if age > max_age {
+                continue;
+            }
+
+            let file_lower = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if !hint_words.is_empty() && hint_words.iter().any(|w| file_lower.contains(w)) {
+                let replace = best_hint_match
+                    .as_ref()
+                    .is_none_or(|(prev_t, _)| mtime > *prev_t);
+                if replace {
+                    best_hint_match = Some((mtime, path.clone()));
+                }
+            }
+
+            if age <= recent_fallback_age {
+                let replace = best_recent
+                    .as_ref()
+                    .is_none_or(|(prev_t, _)| mtime > *prev_t);
+                if replace {
+                    best_recent = Some((mtime, path));
+                }
+            }
+        }
+    }
+
+    best_hint_match
+        .or(best_recent)
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn check_app_update_cmd(app: AppHandle) -> Result<AppUpdateInfo, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let current_version = app.package_info().version.to_string();
+    let in_place_supported = is_in_place_update_supported();
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Не удалось инициализировать модуль обновлений: {e}"))?;
+
+    match updater.check().await {
+        Ok(Some(update)) => Ok(AppUpdateInfo {
+            current_version,
+            update_available: true,
+            latest_version: Some(update.version),
+            notes: update.body.filter(|s| !s.trim().is_empty()),
+            published_at: update.date.map(|d| d.to_string()),
+            in_place_supported,
+            release_page_url: RELEASE_PAGE_URL.to_string(),
+        }),
+        Ok(None) => Ok(AppUpdateInfo {
+            current_version,
+            update_available: false,
+            latest_version: None,
+            notes: None,
+            published_at: None,
+            in_place_supported,
+            release_page_url: RELEASE_PAGE_URL.to_string(),
+        }),
+        Err(err) => Err(format!("Не удалось проверить обновления: {err}")),
+    }
+}
+
+#[tauri::command]
+pub async fn install_app_update_cmd(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    if !is_in_place_update_supported() {
+        return Err(
+            "Автоматическая установка поддерживается на Windows, macOS и в Linux AppImage. Скачайте новую версию на странице релиза GitHub."
+                .to_string(),
+        );
+    }
+
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Не удалось инициализировать модуль обновлений: {e}"))?;
+
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Не удалось проверить наличие обновления: {e}"))?
+    else {
+        return Err("Установлена последняя версия приложения.".to_string());
+    };
+
+    let app_chunk = app.clone();
+    let app_finish = app.clone();
+    let downloaded_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let downloaded_for_chunk = Arc::clone(&downloaded_total);
+    let downloaded_for_finish = Arc::clone(&downloaded_total);
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                let total_so_far = downloaded_for_chunk
+                    .fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(chunk_len as u64);
+                let _ = app_chunk.emit(
+                    "koster://app-update-progress",
+                    AppUpdateProgressEvent {
+                        downloaded_bytes: total_so_far,
+                        total_bytes: content_len,
+                        phase: "downloading".to_string(),
+                    },
+                );
+            },
+            move || {
+                let final_bytes =
+                    downloaded_for_finish.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = app_finish.emit(
+                    "koster://app-update-progress",
+                    AppUpdateProgressEvent {
+                        downloaded_bytes: final_bytes,
+                        total_bytes: Some(final_bytes),
+                        phase: "installing".to_string(),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("Ошибка установки обновления: {e}"))?;
+
+    // Restart cleanly after returning Ok(()) to the frontend IPC caller
+    let app_restart = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        app_restart.restart();
+    });
+
+    Ok(())
 }

@@ -1,32 +1,47 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowUpCircle,
   Check,
+  CheckCircle2,
   Cpu,
+  ExternalLink,
   Eye,
   EyeOff,
   Flame,
   Globe,
+  Loader2,
+  RefreshCw,
   RotateCcw,
   Save,
   Sparkles,
   Trash2,
   Wallpaper,
 } from "lucide-react";
-import { api, kosterUrl, pickImageFile } from "../api";
+import { api, kosterUrl, openExternalUrl, pickImageFile } from "../api";
 import type {
   AppConfig,
+  AppUpdateInfo,
+  AppUpdateProgressEvent,
   BackgroundConfig,
   HardwareProfile,
   InstanceSummary,
   ProxyConfig,
   SaveConfigResult,
 } from "../types";
+import { formatBytes } from "../types";
 
 interface SettingsViewProps {
   config: AppConfig;
   hardware: HardwareProfile | null;
   selectedInstance: InstanceSummary | null;
   bgRev: number;
+  appUpdate: AppUpdateInfo | null;
+  appUpdateChecking: boolean;
+  appUpdateBusy: boolean;
+  appUpdateProgress: AppUpdateProgressEvent | null;
+  appUpdateStatusMsg: string | null;
+  onCheckAppUpdate: (manual?: boolean) => Promise<void>;
+  onInstallAppUpdate: () => void;
   onConfigUpdated: (cfg: AppConfig, bumpBg?: boolean) => void;
   onConfigSaved: (res: SaveConfigResult) => void;
   onClearInstanceBackground: (instanceId: string) => Promise<void>;
@@ -38,6 +53,13 @@ export function SettingsView({
   hardware,
   selectedInstance,
   bgRev,
+  appUpdate,
+  appUpdateChecking,
+  appUpdateBusy,
+  appUpdateProgress,
+  appUpdateStatusMsg,
+  onCheckAppUpdate,
+  onInstallAppUpdate,
   onConfigUpdated,
   onConfigSaved,
   onClearInstanceBackground,
@@ -622,6 +644,143 @@ export function SettingsView({
             </button>
           </div>
         </form>
+
+        {/* Updates & App Version Card */}
+        <section className="rounded-2xl glass-surface p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0">
+                <ArrowUpCircle className="w-5 h-5 text-emerald-300" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-white">Обновления и версия</h2>
+                <p className="text-xs text-slate-400">
+                  Установлена версия:{" "}
+                  <span className="text-slate-200 font-semibold font-mono">
+                    Костёр v{appUpdate?.current_version ?? "1.0.1"}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={appUpdateChecking || appUpdateBusy}
+              onClick={() => void onCheckAppUpdate(true)}
+              className="px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/14 disabled:opacity-50 border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+            >
+              {appUpdateChecking ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>{appUpdateChecking ? "Проверка…" : "Проверить обновления"}</span>
+            </button>
+          </div>
+
+          {appUpdate && !appUpdate.update_available && !appUpdateStatusMsg && (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/30 px-3.5 py-2 text-xs text-emerald-200 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>Установлена последняя версия ✓</span>
+            </div>
+          )}
+
+          {appUpdateStatusMsg && (
+            <div className="rounded-xl bg-white/[0.05] border border-white/10 px-3.5 py-2 text-xs text-slate-200">
+              {appUpdateStatusMsg}
+            </div>
+          )}
+
+          {appUpdate?.update_available && appUpdate.latest_version && (
+            <div className="rounded-xl bg-emerald-500/12 border border-emerald-400/35 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-emerald-200">
+                    Доступна новая версия Костёр v{appUpdate.latest_version}
+                  </div>
+                  <div className="text-[11px] text-slate-300/80">
+                    Подписанный релиз GitHub (Ed25519)
+                  </div>
+                </div>
+                {appUpdate.in_place_supported ? (
+                  <button
+                    type="button"
+                    disabled={appUpdateBusy}
+                    onClick={onInstallAppUpdate}
+                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {appUpdateBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{appUpdateBusy ? "Установка…" : "Обновить и перезапустить"}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl(appUpdate.release_page_url)}
+                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Открыть релиз v{appUpdate.latest_version} ↗</span>
+                  </button>
+                )}
+              </div>
+
+              {appUpdate.notes && (
+                <div className="max-h-36 overflow-y-auto rounded-lg bg-black/35 border border-white/10 p-2.5 text-[11px] text-slate-200 whitespace-pre-wrap leading-relaxed">
+                  {appUpdate.notes}
+                </div>
+              )}
+
+              {appUpdateBusy && appUpdateProgress && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-emerald-200">
+                    <span>
+                      {appUpdateProgress.phase === "installing"
+                        ? "Установка и перезапуск…"
+                        : "Скачивание обновления…"}
+                    </span>
+                    <span className="font-mono">
+                      {appUpdateProgress.total_bytes && appUpdateProgress.total_bytes > 0
+                        ? `${Math.min(
+                            100,
+                            Math.round(
+                              (appUpdateProgress.downloaded_bytes /
+                                appUpdateProgress.total_bytes) *
+                                100
+                            )
+                          )}% · ${formatBytes(appUpdateProgress.downloaded_bytes)}`
+                        : formatBytes(appUpdateProgress.downloaded_bytes)}
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-emerald-400 to-teal-400 transition-all"
+                      style={{
+                        width: `${
+                          appUpdateProgress.phase === "installing"
+                            ? 100
+                            : appUpdateProgress.total_bytes && appUpdateProgress.total_bytes > 0
+                            ? Math.min(
+                                100,
+                                Math.round(
+                                  (appUpdateProgress.downloaded_bytes /
+                                    appUpdateProgress.total_bytes) *
+                                    100
+                                )
+                              )
+                            : 18
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );
