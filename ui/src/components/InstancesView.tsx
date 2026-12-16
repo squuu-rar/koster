@@ -208,7 +208,13 @@ export function InstancesView({
                         : "border-white/[0.06] bg-white/[0.03] hover:bg-white/[0.07] hover:border-white/15"
                     }`}
                   >
-                    <InstanceTile instance={inst} size={46} iconRev={iconRev} />
+                    <InstanceTile
+                      instance={inst}
+                      instanceId={inst.config.id}
+                      instanceName={inst.config.name}
+                      size={46}
+                      iconRev={iconRev}
+                    />
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-1.5">
                         <span className="text-[13.5px] font-bold text-white truncate">
@@ -285,7 +291,13 @@ export function InstancesView({
                 className="group relative rounded-xl transition hover:scale-[1.04] cursor-pointer shrink-0"
                 title="Нажмите, чтобы сменить иконку сборки"
               >
-                <InstanceTile instance={selectedInstance} size={42} iconRev={iconRev} />
+                <InstanceTile
+                  instance={selectedInstance}
+                  instanceId={selectedInstance.config.id}
+                  instanceName={selectedInstance.config.name}
+                  size={42}
+                  iconRev={iconRev}
+                />
               </button>
               <div className="min-w-0 flex-1">
                 <h2 className="text-[15px] font-bold text-white truncate leading-tight">

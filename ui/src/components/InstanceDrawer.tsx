@@ -157,6 +157,7 @@ export function InstanceDrawer({
   const [optPreview, setOptPreview] = useState<OptimizationPreviewResponse | null>(null);
   const [optLoading, setOptLoading] = useState(false);
   const [optApplying, setOptApplying] = useState(false);
+  const [fetchingIcon, setFetchingIcon] = useState(false);
 
   // ---- Tab 4: Settings state ----
   const [name, setName] = useState(instance.config.name);
@@ -540,6 +541,19 @@ export function InstanceDrawer({
       onToast("info", "Иконка сборки сброшена");
     } catch (err) {
       onToast("error", String(err));
+    }
+  };
+
+  const handleAutoFetchIcon = async () => {
+    setFetchingIcon(true);
+    try {
+      await api.autoFetchInstanceIcon(instId);
+      await onRefreshInstances(true, false);
+      onToast("success", `Найдена и установлена обложка для «${instance.config.name}»`);
+    } catch (err) {
+      onToast("error", String(err));
+    } finally {
+      setFetchingIcon(false);
     }
   };
 
@@ -1294,11 +1308,17 @@ export function InstanceDrawer({
             {/* Icon & Personal Background Photo */}
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
               <div className="rounded-xl bg-black/30 border border-white/10 p-3 flex items-center gap-3">
-                <InstanceTile instance={instance} size={50} iconRev={iconRev} />
+                <InstanceTile
+                  instance={instance}
+                  instanceId={instance.config.id}
+                  instanceName={instance.config.name}
+                  size={50}
+                  iconRev={iconRev}
+                />
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-semibold text-white">Иконка сборки</div>
                   <div className="text-[11px] text-slate-400">PNG/JPG/WebP/SVG до 4 МБ</div>
-                  <div className="flex items-center gap-1.5 mt-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                     <button
                       type="button"
                       onClick={handlePickIcon}
@@ -1306,6 +1326,16 @@ export function InstanceDrawer({
                     >
                       <ImageIcon className="w-3 h-3" />
                       Выбрать…
+                    </button>
+                    <button
+                      type="button"
+                      disabled={fetchingIcon}
+                      onClick={() => void handleAutoFetchIcon()}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/35 disabled:opacity-50 text-amber-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      title="Найти родную обложку сборки в Modrinth / CurseForge по названию"
+                    >
+                      <Sparkles className={`w-3 h-3 ${fetchingIcon ? "animate-spin" : ""}`} />
+                      {fetchingIcon ? "Поиск…" : "Найти обложку"}
                     </button>
                     {instance.has_icon && (
                       <button

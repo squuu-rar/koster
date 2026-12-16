@@ -804,7 +804,11 @@ export default function App() {
     }
   };
 
-  const handleInstallLocalModpack = async (path: string, customName: string | null) => {
+  const handleInstallLocalModpack = async (
+    path: string,
+    customName: string | null,
+    iconUrl: string | null = null
+  ) => {
     setActiveModpackInstall({
       title: customName || "Локальный модпак",
       stage: "Чтение архива модпака...",
@@ -812,7 +816,7 @@ export default function App() {
       total: 1,
     });
     try {
-      await api.installLocalModpack(path, customName);
+      await api.installLocalModpack(path, customName, iconUrl);
     } catch (err) {
       setActiveModpackInstall(null);
       pushToast("error", String(err));
@@ -1086,9 +1090,10 @@ export default function App() {
           title={restrictedModpack.title}
           websiteUrl={restrictedModpack.website_url}
           hintName={restrictedModpack.hint_name}
+          iconUrl={restrictedModpack.icon_url}
           onClose={() => setRestrictedModpack(null)}
-          onInstallLocalArchive={(archivePath, customName) =>
-            void handleInstallLocalModpack(archivePath, customName)
+          onInstallLocalArchive={(archivePath, customName, iconUrl) =>
+            void handleInstallLocalModpack(archivePath, customName, iconUrl)
           }
           onToast={pushToast}
         />

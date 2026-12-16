@@ -50,6 +50,7 @@ fn main() {
             commands::switch_instance_to_fabric_cmd,
             commands::set_instance_icon_cmd,
             commands::clear_instance_icon_cmd,
+            commands::auto_fetch_instance_icon_cmd,
             commands::set_instance_background_cmd,
             commands::clear_instance_background_cmd,
             commands::select_instance_cmd,

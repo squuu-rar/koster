@@ -14,14 +14,16 @@ use koster_core::{
     ModpackInstallEvent, ModpackPreview, ModrinthHashMatch, OptimizationBackup,
     OptimizationModSpec, OptimizationModsReport, OptimizationPlan, ProgressCallback,
     ProjectDetails, ProjectVersionItem, SkinModel, account_skin_path, analyze_installed_conflicts,
-    apply_optimization_to_instance, build_optimization_plan, check_candidate_conflicts,
+    apply_optimization_to_instance, attach_modpack_icon_from_archive, attach_modpack_icon_from_url,
+    build_optimization_plan, check_candidate_conflicts,
     check_curseforge_updates, check_modrinth_updates, clear_account_skin, clear_global_background,
     default_download_dirs, delete_instance_world, delete_library_skin, detect_hardware,
     discover_external_launchers, elyby, estimate_java_major_for_mc, fetch_cached_image_bytes,
     fetch_curseforge_file_changelog, fetch_curseforge_project_details,
     fetch_curseforge_project_versions, fetch_fabric_loaders, fetch_forge_versions,
     fetch_modrinth_project_details, fetch_modrinth_project_versions, fetch_neoforge_versions,
-    fetch_version_manifest, has_custom_skin_loader, import_external_profile,
+    fetch_version_manifest, find_and_attach_modpack_cover_by_name, has_custom_skin_loader,
+    import_external_profile,
     import_world_from_folder, import_world_from_zip, inspect_custom_minecraft_folder,
     inspect_modpack_archive, install_curseforge_content, install_curseforge_pack_from_file,
     install_curseforge_specific_file, install_modpack_from_catalog, install_modrinth_project,
@@ -572,6 +574,44 @@ pub async fn clear_instance_icon_cmd(
     })
     .await
     .map_err(|e| format!("Сбой фоновой задачи: {e}"))?
+}
+
+#[tauri::command]
+pub async fn auto_fetch_instance_icon_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<InstanceSummary, String> {
+    let mgr = state.instance_manager.clone();
+    let id_lookup = id.clone();
+    let instance = tokio::task::spawn_blocking(move || mgr.get(&id_lookup))
+        .await
+        .map_err(|e| format!("Сбой фоновой задачи: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    let http = state.http_client().await;
+    let config = state.config.read().await.clone();
+    let mgr_attach = state.instance_manager.clone();
+
+    let updated = find_and_attach_modpack_cover_by_name(
+        &http,
+        &config,
+        &mgr_attach,
+        &instance.id,
+        &instance.name,
+        false,
+    )
+    .await
+    .ok_or_else(|| {
+        format!(
+            "Не удалось найти подходящую обложку для «{}» в каталогах Modrinth и CurseForge",
+            instance.name
+        )
+    })?;
+
+    let mgr_summary = state.instance_manager.clone();
+    tokio::task::spawn_blocking(move || compute_instance_summary(&mgr_summary, updated))
+        .await
+        .map_err(|e| format!("Сбой фоновой задачи: {e}"))
 }
 
 #[tauri::command]
@@ -1972,6 +2012,7 @@ pub async fn install_catalog_modpack_cmd(
                             title: mod_name,
                             website_url,
                             hint_name,
+                            icon_url: input.icon_url.clone(),
                         },
                     );
                 }
@@ -2002,6 +2043,7 @@ pub async fn install_local_modpack_cmd(
     state: State<'_, AppState>,
     path: String,
     custom_name: Option<String>,
+    icon_url: Option<String>,
 ) -> Result<(), String> {
     let mut mp_guard = state.modpack_cancel.lock().await;
     if mp_guard.is_some() {
@@ -2062,7 +2104,45 @@ pub async fn install_local_modpack_cmd(
             };
 
             let ev = match res {
-                Ok(outcome) => ModpackInstallEvent::Finished(Box::new(outcome)),
+                Ok(mut outcome) => {
+                    // Priority 1: explicit catalog icon_url (e.g. via RestrictedModpackModal)
+                    if let Some(url) = icon_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+                        && let Some(updated) =
+                            attach_modpack_icon_from_url(&http, &mgr, &outcome.instance.id, url)
+                                .await
+                    {
+                        outcome.instance = updated;
+                    }
+
+                    // Priority 2: embedded icon.png / pack.png / logo.png inside the modpack archive
+                    if outcome.instance.icon_file.is_none()
+                        && let Some(updated) = attach_modpack_icon_from_archive(
+                            &mgr,
+                            &outcome.instance.id,
+                            &archive_path,
+                        )
+                        .await
+                    {
+                        outcome.instance = updated;
+                    }
+
+                    // Priority 3: fast catalog cover lookup by exact/base pack title
+                    if outcome.instance.icon_file.is_none()
+                        && let Some(updated) = find_and_attach_modpack_cover_by_name(
+                            &http,
+                            &config,
+                            &mgr,
+                            &outcome.instance.id,
+                            &outcome.instance.name,
+                            true,
+                        )
+                        .await
+                    {
+                        outcome.instance = updated;
+                    }
+
+                    ModpackInstallEvent::Finished(Box::new(outcome))
+                }
                 Err(KosterError::Cancelled) => ModpackInstallEvent::Cancelled,
                 Err(err) => ModpackInstallEvent::Failed(err.to_string()),
             };
@@ -3187,6 +3267,7 @@ pub struct ModpackRestrictedEvent {
     pub title: String,
     pub website_url: String,
     pub hint_name: String,
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -9,7 +9,7 @@ use tracing::{info, warn};
 
 use crate::error::{KosterError, Result};
 use crate::fs_util::sanitize_archive_entry_path;
-use crate::instances::{InstanceConfig, InstanceManager, ModLoader};
+use crate::instances::{InstanceConfig, InstanceManager, MAX_INSTANCE_ICON_BYTES, ModLoader};
 
 const SKIP_DIR_NAMES: [&str; 4] = ["logs", "crash-reports", "natives", "__MACOSX"];
 
@@ -697,6 +697,26 @@ fn parse_prism_instance_name(cfg_path: &Path) -> Option<String> {
     None
 }
 
+fn parse_prism_icon_key(cfg_path: &Path) -> Option<String> {
+    let content = fs::read_to_string(cfg_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("iconKey=") {
+            let v = val.trim();
+            if !v.is_empty()
+                && !v.eq_ignore_ascii_case("default")
+                && !v.contains('/')
+                && !v.contains('\\')
+                && !v.contains("..")
+                && !v.contains('\0')
+            {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Deserialize)]
 struct MmcPackFile {
     #[serde(default)]
@@ -746,6 +766,107 @@ struct ModrinthAppProfileJson {
     loader: Option<String>,
     #[serde(default)]
     loader_version: Option<String>,
+    #[serde(default)]
+    icon_path: Option<String>,
+}
+
+fn parse_modrinth_profile_icon_path(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let raw = serde_json::from_slice::<ModrinthAppProfileJson>(&bytes).ok()?;
+    raw.icon_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_valid_external_icon_file(path: &Path) -> bool {
+    const ALLOWED_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if !ALLOWED_EXTS.iter().any(|e| *e == ext) {
+        return false;
+    }
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.len() > 0 && meta.len() <= MAX_INSTANCE_ICON_BYTES as u64,
+        Err(_) => false,
+    }
+}
+
+/// Read-only lookup for an instance icon in Prism Launcher, MultiMC, Modrinth App,
+/// or a custom Minecraft profile folder.
+fn find_external_profile_icon(profile: &ExternalProfile) -> Option<PathBuf> {
+    const ICON_EXTS: [&str; 6] = ["png", "webp", "jpg", "jpeg", "gif", "svg"];
+    const DIRECT_NAMES: [&str; 6] = [
+        "icon.png",
+        "icon.webp",
+        "icon.jpg",
+        "icon.jpeg",
+        "icon.gif",
+        "icon.svg",
+    ];
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let is_nested_mc_dir = profile
+        .game_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".minecraft") || n.eq_ignore_ascii_case("minecraft"));
+    if is_nested_mc_dir && let Some(parent) = profile.game_dir.parent() {
+        candidate_dirs.push(parent.to_path_buf());
+    }
+    candidate_dirs.push(profile.game_dir.clone());
+
+    // 1. Modrinth App `profile.json` -> `icon_path`
+    for dir in &candidate_dirs {
+        let profile_json = dir.join("profile.json");
+        if let Some(raw_icon) = parse_modrinth_profile_icon_path(&profile_json) {
+            let p = PathBuf::from(&raw_icon);
+            let resolved = if p.is_absolute() { p } else { dir.join(p) };
+            if is_valid_external_icon_file(&resolved) {
+                return Some(resolved);
+            }
+        }
+    }
+
+    // 2. Prism Launcher / MultiMC `instance.cfg` -> `iconKey=...`
+    for dir in &candidate_dirs {
+        let instance_cfg = dir.join("instance.cfg");
+        if let Some(icon_key) = parse_prism_icon_key(&instance_cfg) {
+            let mut search_roots = vec![dir.clone()];
+            // `<prism_root>/instances/<instance>` -> `<prism_root>/icons`
+            if let Some(prism_root) = dir.parent().and_then(|p| p.parent()) {
+                search_roots.push(prism_root.join("icons"));
+            }
+            for root in search_roots {
+                let direct = root.join(&icon_key);
+                if is_valid_external_icon_file(&direct) {
+                    return Some(direct);
+                }
+                for ext in ICON_EXTS {
+                    let with_ext = root.join(format!("{icon_key}.{ext}"));
+                    if is_valid_external_icon_file(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Direct icon.* files inside the instance/profile folder
+    for dir in &candidate_dirs {
+        for fname in DIRECT_NAMES {
+            let candidate = dir.join(fname);
+            if is_valid_external_icon_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
 }
 
 fn parse_modrinth_profile_json(
@@ -820,7 +941,7 @@ pub fn import_external_profile(
     loader: ModLoader,
     opts: &ImportOptions,
 ) -> Result<InstanceConfig> {
-    let created = mgr.create_unique(new_name, mc_version, loader, None)?;
+    let mut created = mgr.create_unique(new_name, mc_version, loader, None)?;
     let instance_id = created.id.clone();
 
     let copy_res = (|| -> Result<()> {
@@ -869,6 +990,21 @@ pub fn import_external_profile(
         warn!(instance = %instance_id, error = %err, "Cleaning up incomplete imported instance");
         let _ = mgr.delete(&instance_id);
         return Err(err);
+    }
+
+    // Best-effort read-only copy of the source launcher's profile icon (never fails import).
+    if let Some(icon_path) = find_external_profile_icon(profile) {
+        match mgr.set_instance_icon(&created.id, &icon_path) {
+            Ok(updated) => created = updated,
+            Err(err) => {
+                warn!(
+                    instance = %created.id,
+                    icon = %icon_path.display(),
+                    error = %err,
+                    "Could not copy source profile icon during import (non-fatal)"
+                );
+            }
+        }
     }
 
     info!(
@@ -1321,5 +1457,106 @@ mod tests {
         assert!(delete_instance_world(&mgr, &inst.id, "../escape").is_err());
         delete_instance_world(&mgr, &inst.id, "CoolMap-2").unwrap();
         assert_eq!(list_instance_worlds(&mgr, &inst.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_external_profile_copies_prism_and_modrinth_icons_readonly() {
+        let tmp = tempdir().unwrap();
+        let paths = KosterPaths::from_root(tmp.path().join("koster"));
+        paths.ensure_base_dirs().unwrap();
+        let mgr = InstanceManager::new(paths);
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-icon-payload";
+
+        // 1. Prism Launcher profile with shared `<prism_root>/icons/craftoria.png` via `iconKey=`
+        let prism_root = tmp.path().join("PrismLauncher");
+        let prism_inst = prism_root.join("instances/Craftoria");
+        let prism_game = prism_inst.join(".minecraft");
+        fs::create_dir_all(prism_game.join("mods")).unwrap();
+        fs::create_dir_all(prism_root.join("icons")).unwrap();
+        fs::write(prism_inst.join("instance.cfg"), "name=Craftoria\niconKey=craftoria\n").unwrap();
+        fs::write(prism_root.join("icons/craftoria.png"), png_bytes).unwrap();
+        fs::write(prism_game.join("mods/a.jar"), b"jar").unwrap();
+
+        let prism_prof = ExternalProfile {
+            launcher: ExternalLauncherKind::PrismLauncher,
+            name: "Craftoria".to_string(),
+            game_dir: prism_game.clone(),
+            mc_version_hint: Some("1.21.1".to_string()),
+            loader_hint: Some(ModLoader::NeoForge {
+                version: String::new(),
+            }),
+            worlds_count: 0,
+            mods_count: 1,
+            resourcepacks_count: 0,
+            shaderpacks_count: 0,
+            has_options_txt: false,
+            has_servers_dat: false,
+        };
+        let imported_prism = import_external_profile(
+            &mgr,
+            &prism_prof,
+            "Craftoria",
+            "1.21.1",
+            ModLoader::NeoForge {
+                version: String::new(),
+            },
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(imported_prism.icon_file.as_deref(), Some("icon.png"));
+        let copied_icon = mgr.icon_path(&imported_prism).unwrap();
+        assert_eq!(fs::read(copied_icon).unwrap(), png_bytes);
+        // Source icon untouched (strictly read-only)
+        assert!(prism_root.join("icons/craftoria.png").is_file());
+
+        // 2. Modrinth App profile with `profile.json` -> `icon_path`
+        let mr_prof_dir = tmp.path().join("ModrinthApp/profiles/MyPack");
+        let mr_icon_cache = tmp.path().join("ModrinthApp/caches/icons/pack.webp");
+        fs::create_dir_all(mr_prof_dir.join("mods")).unwrap();
+        fs::create_dir_all(mr_icon_cache.parent().unwrap()).unwrap();
+        fs::write(&mr_icon_cache, b"RIFF0000WEBPdata").unwrap();
+        fs::write(
+            mr_prof_dir.join("profile.json"),
+            serde_json::json!({
+                "name": "MyPack",
+                "game_version": "1.21.4",
+                "loader": "fabric",
+                "icon_path": mr_icon_cache.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(mr_prof_dir.join("mods/b.jar"), b"jar").unwrap();
+
+        let mr_prof = ExternalProfile {
+            launcher: ExternalLauncherKind::ModrinthApp,
+            name: "MyPack".to_string(),
+            game_dir: mr_prof_dir,
+            mc_version_hint: Some("1.21.4".to_string()),
+            loader_hint: Some(ModLoader::Fabric {
+                version: String::new(),
+            }),
+            worlds_count: 0,
+            mods_count: 1,
+            resourcepacks_count: 0,
+            shaderpacks_count: 0,
+            has_options_txt: false,
+            has_servers_dat: false,
+        };
+        let imported_mr = import_external_profile(
+            &mgr,
+            &mr_prof,
+            "MyPack",
+            "1.21.4",
+            ModLoader::Fabric {
+                version: String::new(),
+            },
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(imported_mr.icon_file.as_deref(), Some("icon.webp"));
+        assert!(mgr.icon_path(&imported_mr).is_some_and(|p| p.is_file()));
+        assert!(mr_icon_cache.is_file());
     }
 }

@@ -143,6 +143,8 @@ export const api = {
     invoke<InstanceSummary>("set_instance_icon_cmd", { id, path }),
   clearInstanceIcon: (id: string) =>
     invoke<InstanceSummary>("clear_instance_icon_cmd", { id }),
+  autoFetchInstanceIcon: (id: string) =>
+    invoke<InstanceSummary>("auto_fetch_instance_icon_cmd", { id }),
   setInstanceBackground: (id: string, path: string) =>
     invoke<InstanceSummary>("set_instance_background_cmd", { id, path }),
   clearInstanceBackground: (id: string) =>
@@ -290,8 +292,16 @@ export const api = {
     loader_filter: ModLoader;
     custom_name: string | null;
   }) => invoke<void>("install_catalog_modpack_cmd", { input }),
-  installLocalModpack: (path: string, customName: string | null) =>
-    invoke<void>("install_local_modpack_cmd", { path, customName }),
+  installLocalModpack: (
+    path: string,
+    customName: string | null,
+    iconUrl?: string | null
+  ) =>
+    invoke<void>("install_local_modpack_cmd", {
+      path,
+      customName,
+      iconUrl: iconUrl ?? null,
+    }),
   cancelModpackInstall: () => invoke<void>("cancel_modpack_install_cmd"),
   pickupManualDownloads: (
     instanceId: string,

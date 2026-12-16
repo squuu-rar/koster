@@ -615,6 +615,7 @@ export interface ModpackRestrictedEvent {
   title: string;
   website_url: string;
   hint_name: string;
+  icon_url: string | null;
 }
 
 export type TopTab = "instances" | "catalog" | "friends" | "console" | "settings";

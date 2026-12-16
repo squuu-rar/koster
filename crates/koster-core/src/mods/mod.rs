@@ -32,7 +32,9 @@ pub use media::{
 };
 pub use modpacks::{
     ManualDownloadItem, ManualPickupResult, ModpackFormat, ModpackInstallEvent,
-    ModpackInstallOutcome, ModpackPreview, default_download_dirs, inspect_modpack_archive,
+    ModpackInstallOutcome, ModpackPreview, attach_modpack_icon_from_archive,
+    attach_modpack_icon_from_url, default_download_dirs, extract_modpack_archive_icon,
+    find_and_attach_modpack_cover_by_name, infer_image_ext, inspect_modpack_archive,
     install_curseforge_pack_from_file, install_modpack_from_catalog, install_mrpack_from_file,
     scan_and_pickup_manual_downloads,
 };

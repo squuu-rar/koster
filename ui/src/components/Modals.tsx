@@ -1111,8 +1111,9 @@ interface RestrictedModpackModalProps {
   title: string;
   websiteUrl: string;
   hintName: string;
+  iconUrl: string | null;
   onClose: () => void;
-  onInstallLocalArchive: (path: string, customName: string) => void;
+  onInstallLocalArchive: (path: string, customName: string, iconUrl: string | null) => void;
   onToast: (tone: "info" | "success" | "error", text: string) => void;
 }
 
@@ -1120,6 +1121,7 @@ export function RestrictedModpackModal({
   title,
   websiteUrl,
   hintName,
+  iconUrl,
   onClose,
   onInstallLocalArchive,
   onToast,
@@ -1146,7 +1148,7 @@ export function RestrictedModpackModal({
       if (foundPath) {
         onToast("success", `Найден скачанный архив модпака — начинаю установку «${title}»`);
         onClose();
-        onInstallLocalArchive(foundPath, title);
+        onInstallLocalArchive(foundPath, title, iconUrl);
       } else {
         setNote(
           "Архив модпака пока не найден в «Загрузках». Дождитесь окончания скачивания .zip в браузере или выберите файл вручную."
@@ -1166,7 +1168,7 @@ export function RestrictedModpackModal({
     ]);
     if (!picked) return;
     onClose();
-    onInstallLocalArchive(picked, title);
+    onInstallLocalArchive(picked, title, iconUrl);
   };
 
   return (

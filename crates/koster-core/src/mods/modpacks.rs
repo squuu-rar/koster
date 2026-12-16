@@ -18,15 +18,19 @@ use crate::instances::{InstanceConfig, InstanceManager, ModLoader};
 use crate::minecraft::launch::LaunchCancelToken;
 use crate::mods::curseforge::{
     CURSEFORGE_API_BASE, curseforge_file_page_url, fetch_curseforge_files_batch_with_base,
-    fetch_curseforge_mods_batch_with_base, fetch_curseforge_project_versions,
-    resolve_curseforge_api_key,
+    fetch_curseforge_mods_batch, fetch_curseforge_mods_batch_with_base,
+    fetch_curseforge_project_versions, resolve_curseforge_api_key, search_curseforge,
 };
 use crate::mods::local::{record_installed_content, sanitize_download_filename};
 use crate::mods::media::{MAX_ICON_BYTES, fetch_cached_image_bytes};
 use crate::mods::modrinth::{
-    MODRINTH_API_BASE, fetch_modrinth_project_versions, lookup_modrinth_files_by_sha1_with_base,
+    MODRINTH_API_BASE, fetch_modrinth_project_details, fetch_modrinth_project_versions,
+    lookup_modrinth_files_by_sha1_with_base, search_modrinth,
 };
-use crate::mods::types::{ContentKind, InstalledModMeta, ModSource, VersionChannel};
+use crate::mods::types::{
+    CatalogCategory, CatalogSort, ContentKind, InstalledModMeta, ModSearchHit, ModSource,
+    VersionChannel,
+};
 use crate::net::{ExpectedHash, HashAlgorithm, HttpClient, compute_file_hash};
 
 /// Archive format of an imported or downloaded modpack.
@@ -1316,7 +1320,8 @@ pub async fn install_curseforge_pack_from_file_with_bases(
 // Catalog Modpack Installer (Modrinth / CurseForge -> New Instance + Auto Icon)
 // ---------------------------------------------------------------------------
 
-fn infer_image_ext(url: &str, bytes: &[u8]) -> &'static str {
+/// Infers a supported image file extension from magic bytes (preferred) or URL path fallback.
+pub fn infer_image_ext(url: &str, bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return "png";
     }
@@ -1346,6 +1351,349 @@ fn infer_image_ext(url: &str, bytes: &[u8]) -> &'static str {
         Some("svg") => "svg",
         _ => "png",
     }
+}
+
+/// Scans a `.mrpack` or CurseForge `.zip` modpack archive for an embedded cover icon
+/// (`icon.png`, `icon.webp`, `icon.jpg`, `icon.jpeg`, `pack.png`, `logo.png`) in the root
+/// or `overrides/` / `client-overrides/` directory, respecting the 4 MiB icon size cap.
+pub fn extract_modpack_archive_icon(archive_path: &Path) -> Option<(String, Vec<u8>)> {
+    const ICON_NAMES: [&str; 8] = [
+        "icon.png",
+        "icon.webp",
+        "icon.jpg",
+        "icon.jpeg",
+        "pack.png",
+        "logo.png",
+        "logo.webp",
+        "logo.jpg",
+    ];
+
+    let file = File::open(archive_path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+
+    let mut best: Option<((usize, usize), usize, String)> = None;
+
+    for idx in 0..archive.len() {
+        let Ok(entry) = archive.by_index(idx) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let declared_size = entry.size();
+        if declared_size == 0 || declared_size > MAX_ICON_BYTES as u64 {
+            continue;
+        }
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let Ok(clean) = sanitize_archive_entry_path(&raw_name) else {
+            continue;
+        };
+        let parts: Vec<String> = clean
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_ascii_lowercase()))
+            .collect();
+
+        let (dir_rank, file_name) = match parts.as_slice() {
+            [name] => (0usize, name.as_str()),
+            [dir, name] if dir == "overrides" || dir == "client-overrides" => (1usize, name.as_str()),
+            _ => continue,
+        };
+
+        let Some(name_rank) = ICON_NAMES.iter().position(|cand| *cand == file_name) else {
+            continue;
+        };
+
+        let key = (dir_rank, name_rank);
+        if best.as_ref().is_none_or(|(prev_key, _, _)| key < *prev_key) {
+            best = Some((key, idx, file_name.to_string()));
+        }
+    }
+
+    let (_, best_idx, best_name) = best?;
+    let entry = archive.by_index(best_idx).ok()?;
+    let mut bytes = Vec::new();
+    entry
+        .take((MAX_ICON_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+        return None;
+    }
+
+    let ext = infer_image_ext(&best_name, &bytes);
+    Some((ext.to_string(), bytes))
+}
+
+/// Downloads a cover image from `icon_url` (using the shared image cache) and attaches it
+/// as the instance's `icon_file`. Non-fatal: returns `None` on network or format errors.
+pub async fn attach_modpack_icon_from_url(
+    http: &HttpClient,
+    mgr: &InstanceManager,
+    instance_id: &str,
+    icon_url: &str,
+) -> Option<InstanceConfig> {
+    let url = icon_url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let bytes = match fetch_cached_image_bytes(http, mgr.paths(), url, MAX_ICON_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(instance = instance_id, url = url, error = %err, "Failed to download modpack cover icon");
+            return None;
+        }
+    };
+    let ext = infer_image_ext(url, &bytes);
+    let mgr_icon = mgr.clone();
+    let inst_id = instance_id.to_string();
+    match tokio::task::spawn_blocking(move || mgr_icon.set_instance_icon_bytes(&inst_id, ext, &bytes))
+        .await
+    {
+        Ok(Ok(updated)) => Some(updated),
+        Ok(Err(err)) => {
+            warn!(instance = instance_id, error = %err, "Failed to persist modpack cover icon");
+            None
+        }
+        Err(err) => {
+            warn!(instance = instance_id, error = %err, "Cover icon blocking task failed");
+            None
+        }
+    }
+}
+
+/// Extracts an embedded icon from a local modpack archive and attaches it to the instance.
+pub async fn attach_modpack_icon_from_archive(
+    mgr: &InstanceManager,
+    instance_id: &str,
+    archive_path: &Path,
+) -> Option<InstanceConfig> {
+    let mgr_icon = mgr.clone();
+    let inst_id = instance_id.to_string();
+    let path = archive_path.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        let (ext, bytes) = extract_modpack_archive_icon(&path)?;
+        mgr_icon.set_instance_icon_bytes(&inst_id, &ext, &bytes).ok()
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            warn!(instance = instance_id, error = %err, "Archive icon extraction task failed");
+            None
+        }
+    }
+}
+
+fn normalize_pack_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Strips trailing bracketed tags (`[NeoForge]`, `(2)`) and Minecraft/pack version numbers
+/// from an instance name so catalog search finds the base modpack cleanly.
+fn clean_pack_search_query(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        while let Some(start) = s.find(open) {
+            if let Some(rel_end) = s[start + 1..].find(close) {
+                let end = start + 1 + rel_end + 1;
+                s.replace_range(start..end, " ");
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut tokens: Vec<&str> = s.split_whitespace().collect();
+    while let Some(last) = tokens.last().copied() {
+        let lower = last.to_ascii_lowercase();
+        let trimmed = lower.trim_start_matches('v');
+        let looks_like_ver = !trimmed.is_empty()
+            && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+            && (trimmed.contains('.') || tokens.len() > 1 && trimmed.len() <= 2);
+        let is_loader_tag = matches!(
+            lower.as_str(),
+            "fabric" | "forge" | "neoforge" | "quilt" | "vanilla" | "modpack"
+        );
+        if (looks_like_ver || is_loader_tag) && tokens.len() > 1 {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+
+    let cleaned = tokens.join(" ");
+    if cleaned.trim().is_empty() {
+        raw.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn score_cover_hit(hit: &ModSearchHit, raw_name: &str, clean_name: &str, strict_match: bool) -> u32 {
+    let hit_title = hit.title.trim();
+    let raw_trimmed = raw_name.trim();
+    if hit_title.is_empty() || raw_trimmed.is_empty() {
+        return 0;
+    }
+
+    if hit_title.eq_ignore_ascii_case(raw_trimmed)
+        || hit_title.to_lowercase() == raw_trimmed.to_lowercase()
+    {
+        return 1000;
+    }
+
+    let norm_hit = normalize_pack_title(hit_title);
+    let norm_raw = normalize_pack_title(raw_trimmed);
+    let norm_clean = normalize_pack_title(clean_name);
+    if norm_hit.is_empty() || norm_raw.is_empty() {
+        return 0;
+    }
+
+    if norm_hit == norm_raw || norm_hit == norm_clean {
+        return 920;
+    }
+
+    let slug_norm = normalize_pack_title(&hit.slug);
+    if !slug_norm.is_empty() && (slug_norm == norm_raw || slug_norm == norm_clean) {
+        return 880;
+    }
+
+    if strict_match {
+        // Allow exact base-name prefix when the user's instance name appends a version/tag
+        // (e.g. "NightfallCraft 1.20.1" matching "NightfallCraft").
+        if norm_hit.len() >= 4
+            && (norm_raw.starts_with(&format!("{norm_hit} "))
+                || norm_clean.starts_with(&format!("{norm_hit} ")))
+        {
+            return 780;
+        }
+        return 0;
+    }
+
+    // Relaxed mode (user explicitly clicked "Найти обложку"):
+    // allow strong prefix, substring, or multi-word overlap, but never blind unrelated hits.
+    if norm_hit.len() >= 4
+        && (norm_raw.starts_with(&format!("{norm_hit} "))
+            || norm_hit.starts_with(&format!("{norm_clean} ")))
+    {
+        return 760;
+    }
+
+    if norm_clean.len() >= 4 && (norm_hit.contains(&norm_clean) || norm_clean.contains(&norm_hit)) {
+        return 640;
+    }
+
+    let q_tokens: Vec<&str> = norm_clean.split_whitespace().filter(|t| t.len() >= 2).collect();
+    let h_tokens: Vec<&str> = norm_hit.split_whitespace().filter(|t| t.len() >= 2).collect();
+    if !q_tokens.is_empty() && !h_tokens.is_empty() {
+        let matched = q_tokens.iter().filter(|t| h_tokens.contains(t)).count();
+        if matched > 0 {
+            let ratio_pct = (matched * 100) / q_tokens.len().max(h_tokens.len());
+            if matched == q_tokens.len() || ratio_pct >= 50 {
+                return 400 + (ratio_pct as u32);
+            }
+        }
+    }
+
+    0
+}
+
+/// Searches Modrinth Modpacks and CurseForge Modpacks (when an API key is available)
+/// by `name`, selects the best matching cover `icon_url`, downloads and attaches it
+/// to `instance_id`.
+///
+/// When `strict_match` is `true` (used as automatic fallback after local archive install),
+/// only exact / base-title matches are accepted. When `false` (explicit user click on
+/// «Найти обложку»), strong substring and token-overlap matches are also accepted.
+pub async fn find_and_attach_modpack_cover_by_name(
+    http: &HttpClient,
+    config: &AppConfig,
+    mgr: &InstanceManager,
+    instance_id: &str,
+    name: &str,
+    strict_match: bool,
+) -> Option<InstanceConfig> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean_query = clean_pack_search_query(trimmed);
+    let cf_key = resolve_curseforge_api_key(config);
+
+    let mr_fut = search_modrinth(
+        http,
+        &clean_query,
+        "",
+        &ModLoader::Vanilla,
+        ContentKind::Modpacks,
+        CatalogSort::Relevance,
+        CatalogCategory::All,
+        8,
+        0,
+    );
+    let cf_fut = async {
+        match cf_key.as_deref() {
+            Some(key) => search_curseforge(
+                http,
+                key,
+                &clean_query,
+                "",
+                &ModLoader::Vanilla,
+                ContentKind::Modpacks,
+                CatalogSort::Relevance,
+                CatalogCategory::All,
+                8,
+                0,
+            )
+            .await
+            .ok(),
+            None => None,
+        }
+    };
+
+    let (mr_res, cf_res) = tokio::join!(mr_fut, cf_fut);
+
+    let mut candidates: Vec<(u32, u64, String)> = Vec::new();
+    for hit in mr_res
+        .ok()
+        .into_iter()
+        .flat_map(|p| p.hits)
+        .chain(cf_res.into_iter().flat_map(|p| p.hits))
+    {
+        let Some(url) = hit.icon_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let score = score_cover_hit(&hit, trimmed, &clean_query, strict_match);
+        if score > 0 {
+            candidates.push((score, hit.downloads, url.to_string()));
+        }
+    }
+
+    // Highest match score first, then most popular pack as tie-breaker.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    for (_, _, url) in candidates.into_iter().take(3) {
+        if let Some(updated) = attach_modpack_icon_from_url(http, mgr, instance_id, &url).await {
+            return Some(updated);
+        }
+    }
+
+    None
 }
 
 /// Downloads a modpack from the Modrinth or CurseForge catalog into a temporary cache archive,
@@ -1549,25 +1897,67 @@ pub async fn install_modpack_from_catalog(
         ModSource::Local => unreachable!(),
     };
 
-    let _ = tokio::fs::remove_file(&archive_path).await;
-    let mut outcome = install_res?;
-
-    // Automatically download & attach cover icon to the new instance
-    if let Some(url) = icon_url.map(str::trim).filter(|u| !u.is_empty())
-        && let Ok(bytes) = fetch_cached_image_bytes(http, mgr.paths(), url, MAX_ICON_BYTES).await
-    {
-        let ext = infer_image_ext(url, &bytes);
-        let mgr_icon = mgr.clone();
-        let inst_id = outcome.instance.id.clone();
-        if let Ok(Ok(updated)) = tokio::task::spawn_blocking(move || {
-            mgr_icon.set_instance_icon_bytes(&inst_id, ext, &bytes)
-        })
-        .await
-        {
-            outcome.instance = updated;
+    let outcome_res = install_res;
+    let mut outcome = match outcome_res {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            return Err(err);
         }
+    };
+
+    // Resolve cover icon URL: use passed icon_url, or lazily fetch from project metadata if absent.
+    let mut resolved_icon_url = icon_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+
+    if resolved_icon_url.is_none() {
+        resolved_icon_url = match source {
+            ModSource::Modrinth => {
+                fetch_modrinth_project_details(http, project_id, None, ContentKind::Modpacks)
+                    .await
+                    .ok()
+                    .and_then(|d| d.icon_url)
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+            }
+            ModSource::CurseForge => {
+                if let (Some(api_key), Ok(mod_id)) = (
+                    resolve_curseforge_api_key(config),
+                    project_id.parse::<u64>(),
+                ) {
+                    fetch_curseforge_mods_batch(http, &api_key, &[mod_id])
+                        .await
+                        .ok()
+                        .and_then(|map| map.get(&mod_id).and_then(|m| m.icon_url.clone()))
+                        .map(|u| u.trim().to_string())
+                        .filter(|u| !u.is_empty())
+                } else {
+                    None
+                }
+            }
+            ModSource::Local => None,
+        };
     }
 
+    // 1. Attach cover icon from catalog URL
+    if let Some(url) = resolved_icon_url.as_deref()
+        && let Some(updated) =
+            attach_modpack_icon_from_url(http, mgr, &outcome.instance.id, url).await
+    {
+        outcome.instance = updated;
+    }
+
+    // 2. Fallback: extract embedded icon.png / pack.png from archive BEFORE deleting it
+    if outcome.instance.icon_file.is_none()
+        && let Some(updated) =
+            attach_modpack_icon_from_archive(mgr, &outcome.instance.id, &archive_path).await
+    {
+        outcome.instance = updated;
+    }
+
+    let _ = tokio::fs::remove_file(&archive_path).await;
     Ok(outcome)
 }
 
@@ -2234,5 +2624,61 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn infer_image_ext_and_extract_archive_icon() {
+        // 1. Magic-byte detection takes precedence over URL suffix
+        assert_eq!(infer_image_ext("https://cdn.example/img.jpg", b"\x89PNG\r\n\x1a\nrest"), "png");
+        assert_eq!(infer_image_ext("https://cdn.example/img.png", &[0xFF, 0xD8, 0xFF, 0xE0]), "jpg");
+        assert_eq!(infer_image_ext("https://cdn.example/img.png", b"RIFF1234WEBPdata"), "webp");
+        assert_eq!(infer_image_ext("https://cdn.example/img.png", b"GIF89a..."), "gif");
+        assert_eq!(infer_image_ext("https://cdn.example/img.png", b"  <svg viewBox=\"0 0 16 16\"/>"), "svg");
+        // URL fallback when bytes have unknown header
+        assert_eq!(infer_image_ext("https://cdn.example/cover.webp?v=2", b"unknown"), "webp");
+        assert_eq!(infer_image_ext("https://cdn.example/cover.jpeg", b"unknown"), "jpg");
+        assert_eq!(infer_image_ext("https://cdn.example/noext", b"unknown"), "png");
+
+        let tmp = tempdir().unwrap();
+
+        // 2. Root icon.png wins over overrides/pack.png
+        let root_png = b"\x89PNG\r\n\x1a\nroot-icon-data";
+        let override_png = b"\x89PNG\r\n\x1a\noverride-pack-data";
+        let zip_root = tmp.path().join("with-root-icon.zip");
+        write_zip_entries(
+            &zip_root,
+            &[
+                ("manifest.json", b"{}"),
+                ("overrides/pack.png", override_png),
+                ("icon.png", root_png),
+            ],
+        );
+        let (ext, bytes) = extract_modpack_archive_icon(&zip_root).unwrap();
+        assert_eq!(ext, "png");
+        assert_eq!(bytes, root_png);
+
+        // 3. Fallback to overrides/pack.png when root icon is absent
+        let zip_overrides = tmp.path().join("with-override-icon.zip");
+        write_zip_entries(
+            &zip_overrides,
+            &[
+                ("manifest.json", b"{}"),
+                ("overrides/pack.png", override_png),
+            ],
+        );
+        let (ext2, bytes2) = extract_modpack_archive_icon(&zip_overrides).unwrap();
+        assert_eq!(ext2, "png");
+        assert_eq!(bytes2, override_png);
+
+        // 4. Zip Slip paths and unrelated nested icons are ignored safely
+        let zip_bad = tmp.path().join("zip-slip-icon.zip");
+        write_zip_entries(
+            &zip_bad,
+            &[
+                ("../icon.png", root_png),
+                ("overrides/deep/nested/icon.png", root_png),
+            ],
+        );
+        assert!(extract_modpack_archive_icon(&zip_bad).is_none());
     }
 }
