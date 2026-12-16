@@ -9,7 +9,12 @@ use tracing::warn;
 use crate::error::{KosterError, Result};
 use crate::fs_util::{replace_file_atomic, write_json_atomic};
 use crate::instances::InstanceManager;
+use crate::mods::modrinth::{
+    MODRINTH_API_BASE, fetch_modrinth_projects_batch_with_base,
+    lookup_modrinth_files_by_sha1_with_base,
+};
 use crate::mods::types::{ContentKind, InstalledModEntry, InstalledModMeta, ModSource};
+use crate::net::{HashAlgorithm, HttpClient, compute_file_hash};
 
 const DISABLED_SUFFIX: &str = ".disabled";
 
@@ -284,6 +289,149 @@ pub fn record_installed_content(
     save_registry(mgr, instance_id, kind, &registry)
 }
 
+/// Records multiple installed content metadata entries atomically with a single disk write.
+pub fn record_installed_content_batch(
+    mgr: &InstanceManager,
+    instance_id: &str,
+    kind: ContentKind,
+    metas: Vec<InstalledModMeta>,
+) -> Result<usize> {
+    if metas.is_empty() {
+        return Ok(0);
+    }
+    let mut registry = load_registry(mgr, instance_id, kind)?;
+    let mut count = 0_usize;
+    for mut meta in metas {
+        if validate_safe_filename(&meta.filename).is_err() {
+            continue;
+        }
+        let base = base_filename(&meta.filename).to_string();
+        meta.filename = base.clone();
+        registry.items.insert(base, meta);
+        count += 1;
+    }
+    if count > 0 {
+        save_registry(mgr, instance_id, kind, &registry)?;
+    }
+    Ok(count)
+}
+
+/// Scans an instance's content directory (`mods`, `resourcepacks`, or `shaderpacks`) for files
+/// lacking sidecar metadata (`entry.meta.is_none()`), hashes them with SHA-1 on a blocking thread,
+/// queries Modrinth `/v2/version_files` (in chunks of 100) + `/v2/projects?ids=[...]`, and
+/// persists recognized records into `*_meta.json`.
+pub async fn index_untracked_content(
+    http: &HttpClient,
+    mgr: &InstanceManager,
+    instance_id: &str,
+    kind: ContentKind,
+) -> Result<usize> {
+    index_untracked_content_with_base(http, MODRINTH_API_BASE, mgr, instance_id, kind).await
+}
+
+pub async fn index_untracked_content_with_base(
+    http: &HttpClient,
+    modrinth_base: &str,
+    mgr: &InstanceManager,
+    instance_id: &str,
+    kind: ContentKind,
+) -> Result<usize> {
+    if kind == ContentKind::Modpacks {
+        return Ok(0);
+    }
+
+    let mgr_scan = mgr.clone();
+    let inst_scan = instance_id.to_string();
+    let untracked_hashes: Vec<(String, String)> = tokio::task::spawn_blocking(move || -> Result<_> {
+        let entries = list_installed_content(&mgr_scan, &inst_scan, kind)?;
+        let dir = content_dir(&mgr_scan, &inst_scan, kind)?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if entry.meta.is_some() {
+                continue;
+            }
+            let file_path = dir.join(&entry.filename);
+            match compute_file_hash(&file_path, HashAlgorithm::Sha1) {
+                Ok(sha1) if !sha1.is_empty() => out.push((entry.filename, sha1)),
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        file = %file_path.display(),
+                        error = %err,
+                        "Skipping untracked file that could not be hashed"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|err| KosterError::Io(std::io::Error::other(err.to_string())))??;
+
+    if untracked_hashes.is_empty() {
+        return Ok(0);
+    }
+
+    let hash_list: Vec<String> = untracked_hashes.iter().map(|(_, h)| h.clone()).collect();
+    let matched = lookup_modrinth_files_by_sha1_with_base(http, modrinth_base, &hash_list).await?;
+    if matched.is_empty() {
+        return Ok(0);
+    }
+
+    let project_ids: Vec<String> = matched.values().map(|m| m.project_id.clone()).collect();
+    let briefs = fetch_modrinth_projects_batch_with_base(http, modrinth_base, &project_ids).await;
+
+    let mut metas_to_record: Vec<InstalledModMeta> = Vec::new();
+    for (filename, sha1) in untracked_hashes {
+        let Some(hit) = matched.get(&sha1) else {
+            continue;
+        };
+        let brief = briefs.get(&hit.project_id);
+        let base = base_filename(&filename).to_string();
+        let fallback_name = Path::new(&base)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&base)
+            .to_string();
+
+        let name = brief
+            .map(|b| b.title.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+        let slug = brief
+            .map(|b| b.slug.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let icon_url = brief.and_then(|b| b.icon_url.clone());
+
+        metas_to_record.push(InstalledModMeta {
+            filename: base,
+            name,
+            source: ModSource::Modrinth,
+            project_id: Some(hit.project_id.clone()),
+            slug,
+            version_id: Some(hit.version_id.clone()),
+            version_number: (!hit.version_number.trim().is_empty())
+                .then(|| hit.version_number.clone()),
+            icon_url,
+            installed_by_optimizer: false,
+            incompatible_ids: Vec::new(),
+        });
+    }
+
+    if metas_to_record.is_empty() {
+        return Ok(0);
+    }
+
+    let mgr_save = mgr.clone();
+    let inst_save = instance_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        record_installed_content_batch(&mgr_save, &inst_save, kind, metas_to_record)
+    })
+    .await
+    .map_err(|err| KosterError::Io(std::io::Error::other(err.to_string())))?
+}
+
 /// Records installed mod metadata in `<instance>/mods_meta.json`.
 pub fn record_installed_mod(
     mgr: &InstanceManager,
@@ -508,5 +656,140 @@ mod tests {
         remove_mod(&mgr, &inst.id, "sodium-0.6.0.jar").unwrap();
         assert!(list_installed_mods(&mgr, &inst.id).unwrap().is_empty());
         assert!(!mods_dir.join("sodium-0.6.0.jar").exists());
+    }
+
+    #[tokio::test]
+    async fn index_untracked_content_indexes_shaders_via_sha1_and_is_idempotent() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use sha1::{Digest, Sha1};
+
+        use crate::config::{MirrorConfig, ProxyConfig};
+
+        let tmp = tempdir().unwrap();
+        let paths = KosterPaths::from_root(tmp.path().join("koster"));
+        paths.ensure_base_dirs().unwrap();
+        let mgr = InstanceManager::new(paths);
+        let inst = mgr
+            .create("Craftoria", "1.21.1", ModLoader::Vanilla, None)
+            .unwrap();
+
+        let shader_dir = mgr.game_dir(&inst.id).unwrap().join("shaderpacks");
+        fs::create_dir_all(&shader_dir).unwrap();
+        let bsl_bytes = b"fake-bsl-shader-zip-bytes";
+        let bsl_sha1 = hex::encode(Sha1::digest(bsl_bytes));
+        fs::write(shader_dir.join("BSL_v10.1.3.zip"), bsl_bytes).unwrap();
+        fs::write(shader_dir.join("CustomUnknown.zip"), b"untracked-custom").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let sha_srv = bsl_sha1.clone();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("");
+
+                        let body = if path == "/v2/version_files" {
+                            serde_json::json!({
+                                sha_srv.as_str(): {
+                                    "id": "verBSL10",
+                                    "project_id": "Q1vvjJYV",
+                                    "name": "BSL v10.1.3",
+                                    "version_number": "10.1.3",
+                                    "version_type": "release",
+                                    "date_published": "2026-01-01T00:00:00Z",
+                                    "downloads": 100000,
+                                    "files": [{
+                                        "url": "https://cdn.modrinth.com/data/Q1vvjJYV/versions/verBSL10/BSL_v10.1.3.zip",
+                                        "filename": "BSL_v10.1.3.zip",
+                                        "primary": true,
+                                        "size": 25,
+                                        "hashes": { "sha1": sha_srv.as_str() }
+                                    }],
+                                    "dependencies": []
+                                }
+                            })
+                            .to_string()
+                        } else if path.starts_with("/v2/projects?ids=") {
+                            serde_json::json!([{
+                                "id": "Q1vvjJYV",
+                                "slug": "bsl-shaders",
+                                "title": "BSL Shaders",
+                                "icon_url": "https://cdn.modrinth.com/data/Q1vvjJYV/icon.png"
+                            }])
+                            .to_string()
+                        } else {
+                            "{}".to_string()
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let http = HttpClient::new(&ProxyConfig::None, &MirrorConfig::default()).unwrap();
+        let base = format!("http://{addr}");
+
+        let indexed = index_untracked_content_with_base(
+            &http,
+            &base,
+            &mgr,
+            &inst.id,
+            ContentKind::Shaders,
+        )
+        .await
+        .unwrap();
+        assert_eq!(indexed, 1);
+
+        let entries = list_installed_content(&mgr, &inst.id, ContentKind::Shaders).unwrap();
+        let bsl = entries
+            .iter()
+            .find(|e| e.filename == "BSL_v10.1.3.zip")
+            .unwrap();
+        let meta = bsl.meta.as_ref().unwrap();
+        assert_eq!(meta.source, ModSource::Modrinth);
+        assert_eq!(meta.project_id.as_deref(), Some("Q1vvjJYV"));
+        assert_eq!(meta.slug.as_deref(), Some("bsl-shaders"));
+        assert_eq!(meta.name, "BSL Shaders");
+        assert_eq!(meta.version_number.as_deref(), Some("10.1.3"));
+
+        // Second run: BSL already has metadata, CustomUnknown returns no match -> 0 new records
+        let indexed_again = index_untracked_content_with_base(
+            &http,
+            &base,
+            &mgr,
+            &inst.id,
+            ContentKind::Shaders,
+        )
+        .await
+        .unwrap();
+        assert_eq!(indexed_again, 0);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 }

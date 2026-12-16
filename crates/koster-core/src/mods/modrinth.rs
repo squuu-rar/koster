@@ -120,9 +120,20 @@ struct ModrinthGalleryRaw {
 #[derive(Debug, Deserialize)]
 struct ModrinthBatchProjectSummary {
     id: String,
+    #[serde(default)]
+    slug: String,
     title: String,
     #[serde(default)]
     icon_url: Option<String>,
+}
+
+/// Lightweight project metadata returned by Modrinth `GET /v2/projects?ids=[...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModrinthProjectBrief {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub icon_url: Option<String>,
 }
 
 /// Version record returned by Modrinth `/v2/project/{id}/version` and `/v2/version/{id}`.
@@ -296,35 +307,74 @@ fn modrinth_version_to_item(
     })
 }
 
+/// Batch-fetches lightweight project summaries (`id`, `slug`, `title`, `icon_url`) from Modrinth
+/// via `GET /v2/projects?ids=[...]` in chunks of 100. Non-fatal on network errors.
+pub async fn fetch_modrinth_projects_batch(
+    http: &HttpClient,
+    ids: &[String],
+) -> HashMap<String, ModrinthProjectBrief> {
+    fetch_modrinth_projects_batch_with_base(http, MODRINTH_API_BASE, ids).await
+}
+
+pub async fn fetch_modrinth_projects_batch_with_base(
+    http: &HttpClient,
+    base_url: &str,
+    ids: &[String],
+) -> HashMap<String, ModrinthProjectBrief> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut out: HashMap<String, ModrinthProjectBrief> = HashMap::new();
+    for chunk in unique.chunks(100) {
+        let Ok(ids_json) = serde_json::to_string(chunk) else {
+            continue;
+        };
+        let url = format!(
+            "{}/v2/projects?ids={}",
+            base_url.trim_end_matches('/'),
+            percent_encode(&ids_json)
+        );
+        match http.get_json::<Vec<ModrinthBatchProjectSummary>>(&url).await {
+            Ok(items) => {
+                for p in items {
+                    out.insert(
+                        p.id.clone(),
+                        ModrinthProjectBrief {
+                            id: p.id,
+                            slug: p.slug,
+                            title: p.title,
+                            icon_url: non_empty(p.icon_url),
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed batch project metadata lookup on Modrinth");
+            }
+        }
+    }
+    out
+}
+
 async fn batch_fetch_project_summaries(
     http: &HttpClient,
     base_url: &str,
     ids: &[String],
 ) -> HashMap<String, (String, Option<String>)> {
-    if ids.is_empty() {
-        return HashMap::new();
-    }
-
-    let capped: Vec<&String> = ids.iter().take(100).collect();
-    let Ok(ids_json) = serde_json::to_string(&capped) else {
-        return HashMap::new();
-    };
-    let url = format!(
-        "{}/v2/projects?ids={}",
-        base_url.trim_end_matches('/'),
-        percent_encode(&ids_json)
-    );
-
-    match http.get_json::<Vec<ModrinthBatchProjectSummary>>(&url).await {
-        Ok(items) => items
-            .into_iter()
-            .map(|p| (p.id, (p.title, non_empty(p.icon_url))))
-            .collect(),
-        Err(err) => {
-            warn!(error = %err, "Failed batch project title lookup on Modrinth");
-            HashMap::new()
-        }
-    }
+    fetch_modrinth_projects_batch_with_base(http, base_url, ids)
+        .await
+        .into_iter()
+        .map(|(id, brief)| (id, (brief.title, brief.icon_url)))
+        .collect()
 }
 
 /// Searches Modrinth API v2 for mods, resource packs, or shaders with sorting and category filtering.

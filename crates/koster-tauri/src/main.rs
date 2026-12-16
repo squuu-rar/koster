@@ -65,6 +65,7 @@ fn main() {
             commands::revert_optimization_cmd,
             // Instance Content, Conflicts, Updates & Worlds
             commands::list_instance_content_cmd,
+            commands::index_untracked_content_cmd,
             commands::check_candidate_conflicts_cmd,
             commands::toggle_content_cmd,
             commands::remove_content_cmd,

@@ -23,8 +23,8 @@ use koster_core::{
     fetch_curseforge_project_versions, fetch_fabric_loaders, fetch_forge_versions,
     fetch_modrinth_project_details, fetch_modrinth_project_versions, fetch_neoforge_versions,
     fetch_version_manifest, find_and_attach_modpack_cover_by_name, has_custom_skin_loader,
-    import_external_profile,
-    import_world_from_folder, import_world_from_zip, inspect_custom_minecraft_folder,
+    import_external_profile, import_world_from_folder, import_world_from_zip,
+    index_untracked_content, inspect_custom_minecraft_folder,
     inspect_modpack_archive, install_curseforge_content, install_curseforge_pack_from_file,
     install_curseforge_specific_file, install_modpack_from_catalog, install_modrinth_project,
     install_modrinth_specific_version, install_mrpack_from_file, install_optimization_mods,
@@ -1029,6 +1029,22 @@ pub async fn list_instance_content_cmd(
     })
     .await
     .map_err(|e| format!("Сбой фоновой задачи: {e}"))?
+}
+
+#[tauri::command]
+pub async fn index_untracked_content_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    kind: ContentKind,
+) -> Result<usize, String> {
+    if kind == ContentKind::Modpacks {
+        return Ok(0);
+    }
+    let http = state.http_client().await;
+    let mgr = state.instance_manager.clone();
+    index_untracked_content(&http, &mgr, &instance_id, kind)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

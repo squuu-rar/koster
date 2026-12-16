@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -179,6 +179,7 @@ export function CatalogView({
   const [loading, setLoading] = useState(false);
   const [translatedSummaries, setTranslatedSummaries] = useState<Record<string, string>>({});
   const [installedEntries, setInstalledEntries] = useState<InstalledModEntry[]>([]);
+  const indexedSessionsRef = useRef<Set<string>>(new Set());
 
   // Active Project Details page
   const [activeProject, setActiveProject] = useState<{
@@ -223,17 +224,36 @@ export function CatalogView({
     return { type: modpackLoader, version: "" };
   }, [modpackLoader]);
 
-  // Keep installed content list synced for "Установлен" badges
+  // Keep installed content list synced for "Установлен" badges and lazily SHA-1 index untracked files
   useEffect(() => {
     if (isModpacks || !selectedInstance) {
       setInstalledEntries([]);
       return;
     }
+    const instId = selectedInstance.config.id;
+    const sessionKey = `${instId}:${kind}`;
     let cancelled = false;
     api
-      .listInstanceContent(selectedInstance.config.id, kind)
+      .listInstanceContent(instId, kind)
       .then((res) => {
-        if (!cancelled) setInstalledEntries(res.entries);
+        if (cancelled) return;
+        setInstalledEntries(res.entries);
+
+        const hasUntracked = res.entries.some((e) => e.meta === null);
+        if (hasUntracked && !indexedSessionsRef.current.has(sessionKey)) {
+          indexedSessionsRef.current.add(sessionKey);
+          api
+            .indexUntrackedContent(instId, kind)
+            .then((indexedCount) => {
+              if (cancelled || indexedCount <= 0) return;
+              return api.listInstanceContent(instId, kind).then((fresh) => {
+                if (!cancelled) setInstalledEntries(fresh.entries);
+              });
+            })
+            .catch(() => {
+              // Non-fatal: fallback filename matching still works offline
+            });
+        }
       })
       .catch(() => {
         if (!cancelled) setInstalledEntries([]);
@@ -462,13 +482,90 @@ export function CatalogView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProject?.source, activeProject?.id, projAllMc]);
 
-  const isHitInstalled = (src: ModSource, id: string, slug: string): InstalledModEntry | undefined =>
-    installedEntries.find((e) => {
-      if (!e.meta || e.meta.source !== src) return false;
-      const idMatch = id && e.meta.project_id?.toLowerCase() === id.toLowerCase();
-      const slugMatch = slug && e.meta.slug?.toLowerCase() === slug.toLowerCase();
-      return Boolean(idMatch || slugMatch);
+  const CONTENT_STOP_WORDS = useMemo(
+    () => new Set(["shaders", "shader", "forge", "neoforge", "fabric", "quilt", "mc"]),
+    []
+  );
+
+  const normalizeSlugKey = (raw: string): string =>
+    raw.trim().toLowerCase().replace(/[^a-z0-9а-яё]/g, "");
+
+  const normalizeContentRoot = (raw: string): string => {
+    let s = raw.trim().toLowerCase();
+    s = s.replace(/\.disabled$/i, "");
+    s = s.replace(/\.(jar|zip)$/i, "");
+    // Strip version suffixes starting at `-v1`, `_v10`, `_r5`, ` v1`, `-9.4`, `+mc`, `+1.`
+    const verIdx = s.search(/(?:[-_\s]v\d|[-_\s]r\d|[-_\s]\d|\+mc|\+\d+\.)/i);
+    if (verIdx > 0) {
+      s = s.slice(0, verIdx);
+    }
+    const tokens = s
+      .split(/[^a-z0-9а-яё]+/i)
+      .filter((t) => t.length > 0 && !CONTENT_STOP_WORDS.has(t));
+    return tokens.join("");
+  };
+
+  const isHitInstalled = (
+    src: ModSource,
+    id: string,
+    slug: string,
+    title?: string
+  ): InstalledModEntry | undefined => {
+    const idLower = id.trim().toLowerCase();
+    const slugKey = normalizeSlugKey(slug);
+    const slugRoot = normalizeContentRoot(slug);
+    const titleRoot = title ? normalizeContentRoot(title) : "";
+
+    // 1. Exact same-platform project ID match
+    if (idLower) {
+      const exact = installedEntries.find(
+        (e) =>
+          e.meta?.source === src &&
+          e.meta.project_id &&
+          e.meta.project_id.trim().toLowerCase() === idLower
+      );
+      if (exact) return exact;
+    }
+
+    // 2. Cross-platform slug match (Modrinth <-> CurseForge)
+    if (slugKey.length >= 3 || slugRoot.length >= 3) {
+      const bySlug = installedEntries.find((e) => {
+        if (!e.meta?.slug) return false;
+        const entrySlugKey = normalizeSlugKey(e.meta.slug);
+        if (slugKey.length >= 3 && entrySlugKey === slugKey) return true;
+        const entrySlugRoot = normalizeContentRoot(e.meta.slug);
+        return (
+          entrySlugRoot.length >= 3 &&
+          (entrySlugRoot === slugRoot || (titleRoot.length >= 3 && entrySlugRoot === titleRoot))
+        );
+      });
+      if (bySlug) return bySlug;
+    }
+
+    // 3. Normalized filename & title root match (works for untracked files, overrides, and cross-platform packs)
+    if (slugRoot.length < 3 && titleRoot.length < 3) return undefined;
+    return installedEntries.find((e) => {
+      const fileRoot = normalizeContentRoot(e.filename);
+      if (
+        fileRoot.length >= 3 &&
+        ((slugRoot.length >= 3 && fileRoot === slugRoot) ||
+          (titleRoot.length >= 3 && fileRoot === titleRoot))
+      ) {
+        return true;
+      }
+      if (e.meta?.name) {
+        const metaRoot = normalizeContentRoot(e.meta.name);
+        if (
+          metaRoot.length >= 3 &&
+          ((slugRoot.length >= 3 && metaRoot === slugRoot) ||
+            (titleRoot.length >= 3 && metaRoot === titleRoot))
+        ) {
+          return true;
+        }
+      }
+      return false;
     });
+  };
 
   const handleToggleProjectTranslation = async () => {
     const next = !projShowRu;
@@ -1193,7 +1290,8 @@ export function CatalogView({
                     const installed = isHitInstalled(
                       activeProject.source,
                       activeProject.id,
-                      activeProject.slug
+                      activeProject.slug,
+                      projDetails?.title ?? activeProject.title
                     );
                     if (activeInst) {
                       return (
@@ -1528,7 +1626,8 @@ export function CatalogView({
                 {hits.map((hit) => {
                   const pkey = projectKey(hit.source, hit.id);
                   const activeInst = activeModInstalls[pkey];
-                  const installed = !isModpacks && Boolean(isHitInstalled(hit.source, hit.id, hit.slug));
+                  const installed =
+                    !isModpacks && Boolean(isHitInstalled(hit.source, hit.id, hit.slug, hit.title));
                   const summary =
                     (config.auto_translate_ru && translatedSummaries[pkey]) || hit.description;
 

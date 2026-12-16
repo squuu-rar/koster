@@ -21,10 +21,13 @@ use crate::mods::curseforge::{
     fetch_curseforge_mods_batch, fetch_curseforge_mods_batch_with_base,
     fetch_curseforge_project_versions, resolve_curseforge_api_key, search_curseforge,
 };
-use crate::mods::local::{record_installed_content, sanitize_download_filename};
+use crate::mods::local::{
+    record_installed_content, record_installed_content_batch, sanitize_download_filename,
+};
 use crate::mods::media::{MAX_ICON_BYTES, fetch_cached_image_bytes};
 use crate::mods::modrinth::{
     MODRINTH_API_BASE, fetch_modrinth_project_details, fetch_modrinth_project_versions,
+    fetch_modrinth_projects_batch, lookup_modrinth_files_by_sha1,
     lookup_modrinth_files_by_sha1_with_base, search_modrinth,
 };
 use crate::mods::types::{
@@ -587,6 +590,65 @@ fn extract_overrides_safe(
 // Modrinth `.mrpack` Installer
 // ---------------------------------------------------------------------------
 
+/// Extracts `(project_id, version_id)` from a Modrinth CDN file URL such as:
+/// `https://cdn.modrinth.com/data/<project_id>/versions/<version_id>/<filename>`
+/// (also supports `cdn-raw.modrinth.com` and mirrors preserving `/data/<pid>/versions/<vid>/`).
+pub fn parse_modrinth_cdn_url(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let after_scheme = without_query
+        .strip_prefix("https://")
+        .or_else(|| without_query.strip_prefix("http://"))?;
+    let slash_idx = after_scheme.find('/')?;
+    let path = &after_scheme[slash_idx..];
+
+    let data_pos = path.find("/data/")?;
+    let rest = &path[data_pos + "/data/".len()..];
+    let mut parts = rest.split('/');
+    let project_id = parts.next()?.trim();
+    let versions_seg = parts.next()?.trim();
+    let version_id = parts.next()?.trim();
+
+    if !versions_seg.eq_ignore_ascii_case("versions") {
+        return None;
+    }
+    let is_valid_id = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if !is_valid_id(project_id) || !is_valid_id(version_id) {
+        return None;
+    }
+
+    Some((project_id.to_string(), version_id.to_string()))
+}
+
+fn content_kind_for_rel_path(rel_path: &Path) -> Option<(ContentKind, String)> {
+    let comps: Vec<&str> = rel_path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if comps.len() != 2 {
+        return None;
+    }
+    let kind = match comps[0].to_ascii_lowercase().as_str() {
+        "mods" => ContentKind::Mods,
+        "resourcepacks" => ContentKind::ResourcePacks,
+        "shaderpacks" => ContentKind::Shaders,
+        _ => return None,
+    };
+    Some((kind, comps[1].to_string()))
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("http://127.0.0.1")
+        || low.starts_with("http://localhost")
+        || low.starts_with("http://[::1]")
+}
+
 /// Installs a local Modrinth `.mrpack` archive into a brand-new Koster instance.
 ///
 /// Cleans up the partially created instance on cancellation or fatal error.
@@ -667,8 +729,14 @@ pub async fn install_mrpack_from_file(
         let concurrency = config.max_concurrent_downloads.clamp(1, 16);
         let sem = Arc::new(Semaphore::new(concurrency));
 
+        struct MrpackDownloadedEntry {
+            rel_path: PathBuf,
+            urls: Vec<String>,
+            sha1: Option<String>,
+        }
+
         enum MrpackJobOutcome {
-            Downloaded,
+            Downloaded(Box<MrpackDownloadedEntry>),
             FallbackManual(ManualDownloadItem),
         }
 
@@ -787,15 +855,23 @@ pub async fn install_mrpack_from_file(
                     return Ok(MrpackJobOutcome::FallbackManual(fallback_item));
                 }
 
-                Ok(MrpackJobOutcome::Downloaded)
+                Ok(MrpackJobOutcome::Downloaded(Box::new(MrpackDownloadedEntry {
+                    rel_path,
+                    urls,
+                    sha1: expected_hash.map(|h| h.hex),
+                })))
             });
         }
 
         let mut downloaded_files = 0_usize;
+        let mut downloaded_entries: Vec<MrpackDownloadedEntry> = Vec::new();
         let mut pending_manual: Vec<ManualDownloadItem> = Vec::new();
         while let Some(res) = join_set.join_next().await {
             match res {
-                Ok(Ok(MrpackJobOutcome::Downloaded)) => downloaded_files += 1,
+                Ok(Ok(MrpackJobOutcome::Downloaded(entry))) => {
+                    downloaded_files += 1;
+                    downloaded_entries.push(*entry);
+                }
                 Ok(Ok(MrpackJobOutcome::FallbackManual(item))) => pending_manual.push(item),
                 Ok(Err(err)) => {
                     join_set.abort_all();
@@ -816,6 +892,125 @@ pub async fn install_mrpack_from_file(
             return Err(KosterError::ArchiveError(
                 "Не удалось скачать ни одного файла модпака .mrpack".to_string(),
             ));
+        }
+
+        // Persist Modrinth metadata sidecars (`mods_meta.json`, `resourcepacks_meta.json`,
+        // `shaderpacks_meta.json`) so CatalogView immediately recognizes installed files.
+        struct PendingMrpackMeta {
+            kind: ContentKind,
+            filename: String,
+            project_id: Option<String>,
+            version_id: Option<String>,
+            version_number: Option<String>,
+            sha1: Option<String>,
+            all_loopback: bool,
+        }
+
+        let mut meta_items: Vec<PendingMrpackMeta> = Vec::new();
+        let mut hashes_to_lookup: Vec<String> = Vec::new();
+
+        for entry in &downloaded_entries {
+            let Some((kind, filename)) = content_kind_for_rel_path(&entry.rel_path) else {
+                continue;
+            };
+            let parsed_ids = entry.urls.iter().find_map(|u| parse_modrinth_cdn_url(u));
+            let all_loopback = !entry.urls.is_empty() && entry.urls.iter().all(|u| is_loopback_url(u));
+            let (project_id, version_id) = match parsed_ids {
+                Some((pid, vid)) => (Some(pid), Some(vid)),
+                None => {
+                    if !all_loopback
+                        && let Some(sha1) = entry.sha1.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        hashes_to_lookup.push(sha1.to_ascii_lowercase());
+                    }
+                    (None, None)
+                }
+            };
+            meta_items.push(PendingMrpackMeta {
+                kind,
+                filename,
+                project_id,
+                version_id,
+                version_number: None,
+                sha1: entry.sha1.as_deref().map(|s| s.trim().to_ascii_lowercase()),
+                all_loopback,
+            });
+        }
+
+        if !hashes_to_lookup.is_empty()
+            && let Ok(hash_map) = lookup_modrinth_files_by_sha1(http, &hashes_to_lookup).await
+        {
+            for item in &mut meta_items {
+                if item.project_id.is_none()
+                    && let Some(sha1) = item.sha1.as_deref()
+                    && let Some(found) = hash_map.get(sha1)
+                {
+                    item.project_id = Some(found.project_id.clone());
+                    item.version_id = Some(found.version_id.clone());
+                    if !found.version_number.trim().is_empty() {
+                        item.version_number = Some(found.version_number.clone());
+                    }
+                }
+            }
+        }
+
+        let project_ids_for_briefs: Vec<String> = meta_items
+            .iter()
+            .filter(|m| !m.all_loopback)
+            .filter_map(|m| m.project_id.clone())
+            .collect();
+        let briefs = if project_ids_for_briefs.is_empty() {
+            HashMap::new()
+        } else {
+            fetch_modrinth_projects_batch(http, &project_ids_for_briefs).await
+        };
+
+        let mut by_kind: HashMap<ContentKind, Vec<InstalledModMeta>> = HashMap::new();
+        for item in meta_items {
+            let Some(pid) = item.project_id else {
+                continue;
+            };
+            let brief = briefs.get(&pid);
+            let fallback_name = Path::new(&item.filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&item.filename)
+                .to_string();
+            let name = brief
+                .map(|b| b.title.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_name);
+            let slug = brief
+                .map(|b| b.slug.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let icon_url = brief.and_then(|b| b.icon_url.clone());
+
+            by_kind.entry(item.kind).or_default().push(InstalledModMeta {
+                filename: item.filename,
+                name,
+                source: ModSource::Modrinth,
+                project_id: Some(pid),
+                slug,
+                version_id: item.version_id,
+                version_number: item.version_number,
+                icon_url,
+                installed_by_optimizer: false,
+                incompatible_ids: Vec::new(),
+            });
+        }
+
+        if !by_kind.is_empty() {
+            let mgr_meta = mgr.clone();
+            let inst_meta = instance_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for (kind, metas) in by_kind {
+                    if let Err(err) = record_installed_content_batch(&mgr_meta, &inst_meta, kind, metas) {
+                        warn!(instance = %inst_meta, error = %err, "Failed recording .mrpack content metadata");
+                    }
+                }
+            })
+            .await;
         }
 
         emit_stage(
@@ -2680,5 +2875,39 @@ mod tests {
             ],
         );
         assert!(extract_modpack_archive_icon(&zip_bad).is_none());
+    }
+
+    #[test]
+    fn parse_modrinth_cdn_url_extracts_project_and_version_ids() {
+        assert_eq!(
+            parse_modrinth_cdn_url(
+                "https://cdn.modrinth.com/data/AANobbMI/versions/rAfhHfow/sodium-fabric-0.6.0.jar"
+            ),
+            Some(("AANobbMI".to_string(), "rAfhHfow".to_string()))
+        );
+        assert_eq!(
+            parse_modrinth_cdn_url(
+                "https://cdn-raw.modrinth.com/data/Q1vvjJYV/versions/x9k2Lm1p/BSL_v10.1.3.zip?dl=1"
+            ),
+            Some(("Q1vvjJYV".to_string(), "x9k2Lm1p".to_string()))
+        );
+        assert_eq!(
+            parse_modrinth_cdn_url(
+                "https://mirror.example.org/modrinth/data/HVnmMxH1/versions/v1_2-3/ComplementaryUnbound_r5.7.1.zip"
+            ),
+            Some(("HVnmMxH1".to_string(), "v1_2-3".to_string()))
+        );
+        assert_eq!(
+            parse_modrinth_cdn_url("https://mediafilez.forgecdn.net/files/1234/567/mod.jar"),
+            None
+        );
+        assert_eq!(
+            parse_modrinth_cdn_url("https://cdn.modrinth.com/data/../versions/bad/file.jar"),
+            None
+        );
+        assert_eq!(
+            parse_modrinth_cdn_url("https://cdn.modrinth.com/data/AANobbMI/files/abc/mod.jar"),
+            None
+        );
     }
 }

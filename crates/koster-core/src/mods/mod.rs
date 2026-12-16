@@ -22,9 +22,10 @@ pub use curseforge::{
 };
 pub use html_to_md::html_to_markdown;
 pub use local::{
-    list_installed_content, list_installed_mods, record_installed_content, record_installed_mod,
-    remove_content, remove_existing_project_files, remove_mod, remove_mods_by_filenames,
-    toggle_content, toggle_mod,
+    index_untracked_content, list_installed_content, list_installed_mods, record_installed_content,
+    record_installed_content_batch, record_installed_mod, remove_content,
+    remove_existing_project_files, remove_mod, remove_mods_by_filenames, toggle_content,
+    toggle_mod,
 };
 pub use media::{
     MAX_GALLERY_IMAGE_BYTES, MAX_ICON_BYTES, fetch_cached_image_bytes,
@@ -36,11 +37,12 @@ pub use modpacks::{
     attach_modpack_icon_from_url, default_download_dirs, extract_modpack_archive_icon,
     find_and_attach_modpack_cover_by_name, infer_image_ext, inspect_modpack_archive,
     install_curseforge_pack_from_file, install_modpack_from_catalog, install_mrpack_from_file,
-    scan_and_pickup_manual_downloads,
+    parse_modrinth_cdn_url, scan_and_pickup_manual_downloads,
 };
 pub use modrinth::{
-    ModrinthHashMatch, check_modrinth_updates, fetch_modrinth_compatible_version,
-    fetch_modrinth_project_details, fetch_modrinth_project_versions, install_modrinth_project,
+    ModrinthHashMatch, ModrinthProjectBrief, check_modrinth_updates,
+    fetch_modrinth_compatible_version, fetch_modrinth_project_details,
+    fetch_modrinth_project_versions, fetch_modrinth_projects_batch, install_modrinth_project,
     install_modrinth_specific_version, loader_to_modrinth, lookup_modrinth_files_by_sha1,
     search_modrinth,
 };

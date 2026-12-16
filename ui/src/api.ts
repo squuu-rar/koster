@@ -168,6 +168,8 @@ export const api = {
   // ---- Instance Content, Conflicts, Updates & Worlds ----
   listInstanceContent: (id: string, kind: ContentKind) =>
     invoke<InstanceContentResponse>("list_instance_content_cmd", { id, kind }),
+  indexUntrackedContent: (instanceId: string, kind: ContentKind) =>
+    invoke<number>("index_untracked_content_cmd", { instanceId, kind }),
   checkCandidateConflicts: (
     instanceId: string,
     projectId: string,
