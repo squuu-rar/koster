@@ -17,9 +17,10 @@ use crate::fs_util::{sanitize_archive_entry_path, write_bytes_atomic};
 use crate::instances::{InstanceConfig, InstanceManager, ModLoader};
 use crate::minecraft::launch::LaunchCancelToken;
 use crate::mods::curseforge::{
-    CURSEFORGE_API_BASE, curseforge_file_page_url, fetch_curseforge_files_batch_with_base,
-    fetch_curseforge_mods_batch, fetch_curseforge_mods_batch_with_base,
-    fetch_curseforge_project_versions, resolve_curseforge_api_key, search_curseforge,
+    CURSEFORGE_API_BASE, curseforge_file_page_url, curseforge_files_list_url,
+    fetch_curseforge_files_batch_with_base, fetch_curseforge_mods_batch,
+    fetch_curseforge_mods_batch_with_base, fetch_curseforge_project_versions,
+    resolve_curseforge_api_key, search_curseforge,
 };
 use crate::mods::local::{
     record_installed_content, record_installed_content_batch, sanitize_download_filename,
@@ -299,23 +300,23 @@ pub fn scan_and_pickup_manual_downloads(
         let expected_ext = lower_extension(&item.file_name);
 
         // Pass 1: Match by filename (case-insensitive) + optional SHA-1 verification
-        let mut matched_path: Option<PathBuf> = None;
+        let mut matched: Option<(PathBuf, String)> = None;
         for (path, fname, _) in &candidates {
             if fname.eq_ignore_ascii_case(&item.file_name) {
                 if let Some(want_sha) = expected_sha.as_deref() {
                     if get_sha1(path).as_deref() == Some(want_sha) {
-                        matched_path = Some(path.clone());
+                        matched = Some((path.clone(), item.file_name.clone()));
                         break;
                     }
                 } else {
-                    matched_path = Some(path.clone());
+                    matched = Some((path.clone(), fname.clone()));
                     break;
                 }
             }
         }
 
         // Pass 2: Match by exact SHA-1 among files of the same extension (catches `mod (1).jar`)
-        if matched_path.is_none()
+        if matched.is_none()
             && let Some(want_sha) = expected_sha.as_deref()
         {
             for (path, _, ext) in &candidates {
@@ -323,19 +324,60 @@ pub fn scan_and_pickup_manual_downloads(
                     continue;
                 }
                 if get_sha1(path).as_deref() == Some(want_sha) {
-                    matched_path = Some(path.clone());
+                    matched = Some((path.clone(), item.file_name.clone()));
                     break;
                 }
             }
         }
 
-        let Some(src_path) = matched_path else {
+        // Pass 3: For archived/version-flexible items (`expected_sha1 == None`), accept a newer
+        // version matching the normalized mod/file prefix (e.g. `BookOfDragons-1.20.1-2.5.jar`).
+        if matched.is_none() && expected_sha.is_none() {
+            let file_root = normalized_manual_prefix(&item.file_name);
+            let name_base = item.mod_name.split(" (").next().unwrap_or(&item.mod_name);
+            let name_root = normalized_manual_prefix(name_base);
+
+            let mut best_cand: Option<(std::time::SystemTime, PathBuf, String)> = None;
+            for (path, fname, ext) in &candidates {
+                if expected_ext.is_some() && *ext != expected_ext {
+                    continue;
+                }
+                let cand_root = normalized_manual_prefix(fname);
+                if cand_root.len() < 4 {
+                    continue;
+                }
+                let matches_file = file_root.len() >= 4
+                    && (cand_root == file_root
+                        || cand_root.starts_with(&file_root)
+                        || file_root.starts_with(&cand_root));
+                let matches_name = name_root.len() >= 4
+                    && (cand_root == name_root
+                        || cand_root.starts_with(&name_root)
+                        || name_root.starts_with(&cand_root));
+                if matches_file || matches_name {
+                    let mtime = fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if best_cand
+                        .as_ref()
+                        .is_none_or(|(prev_time, _, _)| mtime > *prev_time)
+                    {
+                        best_cand = Some((mtime, path.clone(), fname.clone()));
+                    }
+                }
+            }
+            if let Some((_, path, fname)) = best_cand {
+                matched = Some((path, fname));
+            }
+        }
+
+        let Some((src_path, target_fname)) = matched else {
             result.remaining.push(item.clone());
             continue;
         };
 
         let kind = subdir_to_content_kind(&item.target_subdir)?;
-        let safe_filename = sanitize_download_filename(&item.file_name)?;
+        let safe_filename = sanitize_download_filename(&target_fname)?;
         let dest_dir = game_dir.join(kind.game_subdir());
         fs::create_dir_all(&dest_dir)?;
         let dest_path = dest_dir.join(&safe_filename);
@@ -344,9 +386,20 @@ pub fn scan_and_pickup_manual_downloads(
         let bytes = fs::read(&src_path)?;
         write_bytes_atomic(&dest_path, &bytes)?;
 
+        let clean_meta_name = item
+            .mod_name
+            .split(" (версия заархивирована")
+            .next()
+            .unwrap_or(&item.mod_name)
+            .trim()
+            .to_string();
         let meta = InstalledModMeta {
             filename: safe_filename,
-            name: item.mod_name.clone(),
+            name: if clean_meta_name.is_empty() {
+                item.mod_name.clone()
+            } else {
+                clean_meta_name
+            },
             source: ModSource::CurseForge,
             project_id: item.source_project_id.clone(),
             slug: None,
@@ -361,6 +414,52 @@ pub fn scan_and_pickup_manual_downloads(
     }
 
     Ok(result)
+}
+
+fn normalized_manual_prefix(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let no_ext = lower
+        .strip_suffix(".disabled")
+        .unwrap_or(&lower);
+    let no_ext = no_ext
+        .strip_suffix(".jar")
+        .or_else(|| no_ext.strip_suffix(".zip"))
+        .unwrap_or(no_ext);
+
+    let bytes = no_ext.as_bytes();
+    let mut cut = no_ext.len();
+    for i in 1..bytes.len() {
+        let ch = bytes[i];
+        let is_sep = ch == b'-' || ch == b'_' || ch == b' ' || ch == b'+';
+        if !is_sep {
+            continue;
+        }
+        let next = bytes.get(i + 1).copied();
+        let next2 = bytes.get(i + 2).copied();
+        let starts_ver = match (next, next2) {
+            (Some(c), _) if c.is_ascii_digit() => true,
+            (Some(b'v' | b'r'), Some(c)) if c.is_ascii_digit() => true,
+            (Some(b'm'), Some(b'c')) => true,
+            _ => false,
+        };
+        if starts_ver {
+            cut = i;
+            break;
+        }
+    }
+
+    let head = &no_ext[..cut];
+    let mut out = String::with_capacity(head.len());
+    for token in head.split(|c: char| !c.is_alphanumeric()) {
+        if matches!(
+            token,
+            "" | "forge" | "neoforge" | "fabric" | "quilt" | "mc" | "mod" | "shaders" | "shader"
+        ) {
+            continue;
+        }
+        out.push_str(token);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,8 +1326,22 @@ pub async fn install_curseforge_pack_from_file_with_bases(
                     }
                 });
             let website_base = summary.map(|s| s.website_url.as_str()).unwrap_or("");
-            let file_page_url =
-                curseforge_file_page_url(website_base, cf_file.mod_id, cf_file.id);
+            let is_archived = cf_file.is_archived();
+            let file_page_url = if is_archived {
+                curseforge_files_list_url(website_base, cf_file.mod_id)
+            } else {
+                curseforge_file_page_url(website_base, cf_file.mod_id, cf_file.id)
+            };
+            let manual_mod_name = if is_archived {
+                format!("{mod_name} (версия заархивирована — скачайте актуальную для MC)")
+            } else {
+                mod_name.clone()
+            };
+            let manual_expected_sha1 = if is_archived {
+                None
+            } else {
+                cf_file.sha1.clone()
+            };
 
             struct ResolvedCfSource {
                 url: String,
@@ -1269,10 +1382,10 @@ pub async fn install_curseforge_pack_from_file_with_bases(
             }) = resolved
             else {
                 pending_manual.push(ManualDownloadItem {
-                    mod_name,
+                    mod_name: manual_mod_name,
                     file_name: cf_file.file_name,
                     target_subdir: target_subdir.to_string(),
-                    expected_sha1: cf_file.sha1,
+                    expected_sha1: manual_expected_sha1,
                     website_url: file_page_url,
                     source_project_id: Some(cf_file.mod_id.to_string()),
                     source_file_id: Some(cf_file.id.to_string()),
@@ -1283,10 +1396,10 @@ pub async fn install_curseforge_pack_from_file_with_bases(
             let safe_filename = sanitize_download_filename(&cf_file.file_name)?;
             let dest_path = game_dir.join(kind.game_subdir()).join(&safe_filename);
             let manual_item = ManualDownloadItem {
-                mod_name: mod_name.clone(),
+                mod_name: manual_mod_name,
                 file_name: safe_filename.clone(),
                 target_subdir: target_subdir.to_string(),
-                expected_sha1: cf_file.sha1.clone(),
+                expected_sha1: manual_expected_sha1,
                 website_url: file_page_url,
                 source_project_id: Some(cf_file.mod_id.to_string()),
                 source_file_id: Some(cf_file.id.to_string()),
@@ -2909,5 +3022,145 @@ mod tests {
             parse_modrinth_cdn_url("https://cdn.modrinth.com/data/AANobbMI/files/abc/mod.jar"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn archived_curseforge_file_uses_files_all_url_and_prefix_pickup() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let tmp = tempdir().unwrap();
+        let paths = KosterPaths::from_root(tmp.path().join("koster"));
+        paths.ensure_base_dirs().unwrap();
+        let mgr = InstanceManager::new(paths);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cf_base = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("");
+
+                        let body = if path == "/v1/mods/files" {
+                            serde_json::json!({
+                                "data": [{
+                                    "id": 7870334,
+                                    "modId": 991122,
+                                    "displayName": "BookOfDragons-1.20.1-1.0.jar",
+                                    "fileName": "BookOfDragons-1.20.1-1.0.jar",
+                                    "downloadUrl": null,
+                                    "isAvailable": false,
+                                    "fileStatus": 8,
+                                    "hashes": [{ "algo": 1, "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+                                }]
+                            })
+                            .to_string()
+                        } else if path == "/v1/mods" {
+                            serde_json::json!({
+                                "data": [{
+                                    "id": 991122,
+                                    "name": "Book of Dragons",
+                                    "slug": "book-of-dragons",
+                                    "classId": 6,
+                                    "links": {
+                                        "websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/book-of-dragons"
+                                    }
+                                }]
+                            })
+                            .to_string()
+                        } else {
+                            "{}".to_string()
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let manifest = serde_json::json!({
+            "minecraft": {
+                "version": "1.20.1",
+                "modLoaders": [{ "id": "forge-47.3.0", "primary": true }]
+            },
+            "name": "Archived Test Pack",
+            "version": "1.0",
+            "overrides": "overrides",
+            "files": [
+                { "projectID": 991122, "fileID": 7870334, "required": true }
+            ]
+        });
+        let cf_zip = tmp.path().join("archived-pack.zip");
+        write_zip_entries(&cf_zip, &[("manifest.json", manifest.to_string().as_bytes())]);
+
+        let http = HttpClient::new(&ProxyConfig::None, &MirrorConfig::default()).unwrap();
+        let cfg = AppConfig::default();
+
+        let outcome = install_curseforge_pack_from_file_with_bases(
+            &http,
+            &cf_base,
+            &cf_base,
+            "fake-key",
+            &cfg,
+            &mgr,
+            &cf_zip,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.pending_manual.len(), 1);
+        let item = &outcome.pending_manual[0];
+        assert_eq!(
+            item.website_url,
+            "https://www.curseforge.com/minecraft/mc-mods/book-of-dragons/files/all"
+        );
+        assert!(item.mod_name.contains("версия заархивирована"));
+        assert!(item.expected_sha1.is_none());
+
+        // Simulate user downloading a newer version of Book of Dragons into Downloads
+        let dl_dir = tmp.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let newer_bytes = b"newer-book-of-dragons-jar";
+        fs::write(dl_dir.join("BookOfDragons-1.20.1-2.5.jar"), newer_bytes).unwrap();
+
+        let pickup = scan_and_pickup_manual_downloads(
+            &mgr,
+            &outcome.instance.id,
+            &outcome.pending_manual,
+            &[dl_dir],
+        )
+        .unwrap();
+        assert_eq!(pickup.picked_up.len(), 1);
+        assert!(pickup.remaining.is_empty());
+
+        let mods = list_installed_mods(&mgr, &outcome.instance.id).unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].filename, "BookOfDragons-1.20.1-2.5.jar");
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 }

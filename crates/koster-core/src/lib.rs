@@ -23,6 +23,9 @@ pub use config::{
     clear_global_background, global_background_path, set_global_background,
 };
 pub use error::{KosterError, Result};
+pub use fs_util::{
+    filter_xdg_data_dirs_for_appdir, strip_appimage_env_from_std, strip_appimage_env_from_tokio,
+};
 pub use hardware::{GpuInfo, GpuKind, GpuVendor, HardwareProfile, detect_hardware};
 pub use import::{
     ExternalDiscovery, ExternalLauncherKind, ExternalProfile, ExternalSearchRoots, ExternalWorld,
@@ -56,7 +59,7 @@ pub use mods::{
     analyze_installed_conflicts, attach_modpack_icon_from_archive, attach_modpack_icon_from_url,
     canonical_mod_keys_for_entry, canonical_mod_keys_from_parts, check_candidate_conflicts,
     check_curseforge_updates, check_modrinth_updates, curseforge_file_page_url,
-    default_download_dirs, detect_conflicting_renderer, extract_modpack_archive_icon,
+    curseforge_files_list_url, default_download_dirs, detect_conflicting_renderer, extract_modpack_archive_icon,
     fetch_cached_image_bytes, fetch_curseforge_file_changelog, fetch_curseforge_files_batch,
     fetch_curseforge_mods_batch, fetch_curseforge_project_details,
     fetch_curseforge_project_versions, fetch_modrinth_project_details,
@@ -80,10 +83,10 @@ pub use net::{
 };
 pub use optimizer::{
     OptimizationBackup, OptimizationPlan, PerformanceTier, apply_optimization_to_instance,
-    build_optimization_plan, classify_hardware, estimate_java_major_for_mc,
-    has_optimization_backup, load_optimization_backup, recommend_ram_mb,
-    record_optimization_mods_report, record_optimizer_installed_mods,
-    revert_optimization_for_instance,
+    build_optimization_plan, build_optimization_plan_with_mods, classify_hardware,
+    estimate_java_major_for_mc, has_optimization_backup, load_optimization_backup,
+    recommend_ram_mb, recommend_ram_mb_for_mods, record_optimization_mods_report,
+    record_optimizer_installed_mods, revert_optimization_for_instance,
 };
 pub use paths::KosterPaths;
 pub use skins::{

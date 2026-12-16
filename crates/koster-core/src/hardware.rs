@@ -411,7 +411,9 @@ fn enrich_or_fallback_linux_gpus(gpus: &mut Vec<(GpuInfo, Option<String>)>, os: 
     }
 
     // Fallback 1: parse `lspci -mm` for VGA / 3D / Display controllers
-    if let Ok(output) = Command::new("lspci").arg("-mm").output()
+    let mut lspci_cmd = Command::new("lspci");
+    crate::fs_util::strip_appimage_env_from_std(&mut lspci_cmd);
+    if let Ok(output) = lspci_cmd.arg("-mm").output()
         && output.status.success()
     {
         let stdout = String::from_utf8_lossy(&output.stdout);

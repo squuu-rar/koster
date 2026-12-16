@@ -15,7 +15,9 @@ use crate::accounts::{Account, AccountKind, AccountStore};
 use crate::config::AppConfig;
 use crate::elyby;
 use crate::error::{KosterError, Result};
-use crate::fs_util::extract_zip_safe;
+use crate::fs_util::{extract_zip_safe, strip_appimage_env_from_tokio};
+#[cfg(unix)]
+use crate::fs_util::strip_appimage_env_from_std;
 use crate::hardware::{GpuKind, GpuVendor, HardwareProfile, detect_hardware};
 use crate::instances::{InstanceConfig, InstanceManager, ModLoader};
 use crate::java;
@@ -1085,8 +1087,9 @@ async fn run_launch_inner(
         "Spawning Minecraft process"
     );
 
-    // 11. Spawn process with piped stdout/stderr
+    // 11. Spawn process with piped stdout/stderr (cleaned from Linux AppImage env overrides)
     let mut cmd = Command::new(&spec.program);
+    strip_appimage_env_from_tokio(&mut cmd);
     cmd.args(&spec.args)
         .current_dir(&spec.working_dir)
         .envs(spec.env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -1171,11 +1174,42 @@ async fn run_launch_inner(
                 events,
                 LaunchEvent::LogLine {
                     is_stderr: false,
-                    line: "[Koster] Остановка процесса Minecraft по запросу пользователя...".to_string(),
+                    line: "[Koster] Мягкая остановка Minecraft по запросу пользователя...".to_string(),
                 },
             ).await;
-            let _ = child.kill().await;
-            child.wait().await?
+            #[cfg(unix)]
+            {
+                if let Some(child_pid) = child.id() {
+                    let mut term_cmd = std::process::Command::new("kill");
+                    strip_appimage_env_from_std(&mut term_cmd);
+                    let _ = term_cmd
+                        .args(["-TERM", &child_pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(4), child.wait()).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        warn!(pid, "Minecraft did not exit within 4s after SIGTERM; sending SIGKILL");
+                        emit_event(
+                            events,
+                            LaunchEvent::LogLine {
+                                is_stderr: false,
+                                line: "[Koster] Процесс Minecraft не завершился за 4 с — принудительная остановка.".to_string(),
+                            },
+                        ).await;
+                        let _ = child.kill().await;
+                        child.wait().await?
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
+                child.wait().await?
+            }
         }
     };
 

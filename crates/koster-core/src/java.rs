@@ -90,6 +90,7 @@ pub async fn inspect_java_binary(path: &Path) -> Option<JavaRuntime> {
     }
 
     let mut cmd = Command::new(path);
+    crate::fs_util::strip_appimage_env_from_tokio(&mut cmd);
     cmd.arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -15,7 +15,7 @@ use koster_core::{
     OptimizationModSpec, OptimizationModsReport, OptimizationPlan, ProgressCallback,
     ProjectDetails, ProjectVersionItem, SkinModel, account_skin_path, analyze_installed_conflicts,
     apply_optimization_to_instance, attach_modpack_icon_from_archive, attach_modpack_icon_from_url,
-    build_optimization_plan, check_candidate_conflicts,
+    build_optimization_plan_with_mods, check_candidate_conflicts,
     check_curseforge_updates, check_modrinth_updates, clear_account_skin, clear_global_background,
     default_download_dirs, delete_instance_world, delete_library_skin, detect_hardware,
     discover_external_launchers, elyby, estimate_java_major_for_mc, fetch_cached_image_bytes,
@@ -35,8 +35,8 @@ use koster_core::{
     resolve_microsoft_client_id, revert_optimization_for_instance, run_launch_pipeline,
     scan_and_pickup_manual_downloads, search_curseforge, search_modrinth,
     select_account_skin_from_library, select_optimization_mod_slugs, set_account_skin_from_file,
-    set_account_skin_model, set_global_background, start_device_code_flow, toggle_content,
-    translate_markdown_to_ru, translate_text_to_ru,
+    set_account_skin_model, set_global_background, start_device_code_flow,
+    strip_appimage_env_from_std, toggle_content, translate_markdown_to_ru, translate_text_to_ru,
 };
 use koster_p2p::{
     ClientSession, ClientStatusSnapshot, HostSession, HostStartConfig, HostStatusSnapshot,
@@ -288,30 +288,53 @@ fn sha256_url_hex(url: &str) -> String {
 
 fn open_path_os(target: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(target);
-        c
-    };
+    {
+        let candidates: [(&str, Vec<&str>); 3] = [
+            ("xdg-open", vec![target]),
+            ("gio", vec!["open", target]),
+            ("kioclient", vec!["exec", target]),
+        ];
+        let mut last_err = String::new();
+        for (bin, args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            strip_appimage_env_from_std(&mut cmd);
+            cmd.args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            match cmd.spawn() {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    last_err = format!("{bin}: {err}");
+                }
+            }
+        }
+        Err(format!("Не удалось открыть путь ({last_err})"))
+    }
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(target);
-        c
-    };
+    {
+        let mut cmd = std::process::Command::new("open");
+        strip_appimage_env_from_std(&mut cmd);
+        cmd.arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось открыть путь: {e}"))
+    }
     #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("explorer");
-        c.arg(target);
-        c
-    };
-
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Не удалось открыть путь: {e}"))
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        strip_appimage_env_from_std(&mut cmd);
+        cmd.arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось открыть путь: {e}"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -905,7 +928,16 @@ pub async fn get_optimization_preview_cmd(
         .map_err(|e| e.to_string())?;
     let is_modded = !matches!(inst.loader, ModLoader::Vanilla);
     let required_java = estimate_java_major_for_mc(&inst.mc_version);
-    let plan = build_optimization_plan(&hw, &inst.mc_version, required_java, is_modded);
+    let active_mods = list_installed_content(&state.instance_manager, &inst.id, ContentKind::Mods)
+        .map(|list| list.into_iter().filter(|e| e.enabled).count())
+        .unwrap_or(0);
+    let plan = build_optimization_plan_with_mods(
+        &hw,
+        &inst.mc_version,
+        required_java,
+        is_modded,
+        active_mods,
+    );
     let recommended_mods = select_optimization_mod_slugs(&hw, &inst.loader);
     let backup = load_optimization_backup(&state.instance_manager, &inst.id);
     let is_up_to_date = backup.as_ref().is_some_and(|b| b.is_up_to_date_for(&inst));

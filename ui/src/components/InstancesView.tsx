@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   Download,
   FolderOpen,
@@ -318,6 +319,18 @@ export function InstancesView({
                   <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-white/[0.08] border border-white/10 text-[10.5px] font-medium text-slate-200 ml-0.5">
                     {((selectedInstance.config.memory_mb ?? config.default_memory_mb) / 1024).toFixed(1)} ГБ ОЗУ
                   </span>
+                  {selectedInstance.mods_count >= 150 &&
+                    (selectedInstance.config.memory_mb ?? config.default_memory_mb) < 6144 && (
+                      <button
+                        type="button"
+                        onClick={() => onSetDrawerTab("settings")}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/40 text-[10px] font-semibold text-amber-200 transition cursor-pointer"
+                        title="Откройте настройки сборки или автооптимизацию, чтобы выделить 8 ГБ ОЗУ"
+                      >
+                        <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                        Для 150+ модов рекомендуем 8 ГБ ОЗУ
+                      </button>
+                    )}
                 </div>
               </div>
             </div>

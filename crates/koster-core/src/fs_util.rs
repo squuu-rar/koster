@@ -8,6 +8,115 @@ use uuid::Uuid;
 
 use crate::error::{KosterError, Result};
 
+#[cfg(any(target_os = "linux", test))]
+const APPIMAGE_STRIP_ENV_VARS: [&str; 14] = [
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "GTK_PATH",
+    "GTK_EXE_PREFIX",
+    "GTK_DATA_PREFIX",
+    "GTK_IM_MODULE_FILE",
+    "GIO_MODULE_DIR",
+    "GIO_EXTRA_MODULES",
+    "GDK_PIXBUF_MODULEDIR",
+    "GDK_PIXBUF_MODULE_FILE",
+    "PYTHONHOME",
+    "PYTHONPATH",
+];
+
+/// Filters out entries rooted inside `appdir` from a colon-separated `XDG_DATA_DIRS` string,
+/// preserving system and Flatpak export paths (e.g. `/usr/share`, `/var/lib/flatpak/exports/share`).
+pub fn filter_xdg_data_dirs_for_appdir(xdg_data_dirs: &str, appdir: &str) -> String {
+    let trimmed_appdir = appdir.trim();
+    if trimmed_appdir.is_empty() {
+        return xdg_data_dirs.to_string();
+    }
+    let clean_appdir = if trimmed_appdir == "/" {
+        "/"
+    } else {
+        trimmed_appdir.trim_end_matches('/')
+    };
+    let prefix = if clean_appdir == "/" {
+        "/".to_string()
+    } else {
+        format!("{clean_appdir}/")
+    };
+
+    xdg_data_dirs
+        .split(':')
+        .filter(|seg| {
+            let s = seg.trim();
+            if s.is_empty() {
+                return false;
+            }
+            if clean_appdir == "/" {
+                return false;
+            }
+            let s_clean = s.trim_end_matches('/');
+            s_clean != clean_appdir && !s.starts_with(&prefix)
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Removes Linux `.AppImage` bundled-library environment overrides from a `std::process::Command`
+/// so host tools (`xdg-open`, `gio`, `kioclient`, system `java`, etc.) load native host libraries.
+///
+/// No-op on non-Linux targets or when not running inside an AppImage.
+pub fn strip_appimage_env_from_std(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("APPIMAGE").is_none() && std::env::var_os("APPDIR").is_none() {
+            return;
+        }
+        for var in APPIMAGE_STRIP_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        if let (Ok(xdg), Ok(appdir)) = (std::env::var("XDG_DATA_DIRS"), std::env::var("APPDIR")) {
+            let cleaned = filter_xdg_data_dirs_for_appdir(&xdg, &appdir);
+            if cleaned.is_empty() {
+                cmd.env_remove("XDG_DATA_DIRS");
+            } else {
+                cmd.env("XDG_DATA_DIRS", cleaned);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Removes Linux `.AppImage` bundled-library environment overrides from a `tokio::process::Command`
+/// so spawned Java / Minecraft / installer processes load native host Mesa/LWJGL/OpenAL/GLIBC libs.
+///
+/// No-op on non-Linux targets or when not running inside an AppImage.
+pub fn strip_appimage_env_from_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("APPIMAGE").is_none() && std::env::var_os("APPDIR").is_none() {
+            return;
+        }
+        for var in APPIMAGE_STRIP_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        if let (Ok(xdg), Ok(appdir)) = (std::env::var("XDG_DATA_DIRS"), std::env::var("APPDIR")) {
+            let cleaned = filter_xdg_data_dirs_for_appdir(&xdg, &appdir);
+            if cleaned.is_empty() {
+                cmd.env_remove("XDG_DATA_DIRS");
+            } else {
+                cmd.env("XDG_DATA_DIRS", cleaned);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Builds a sibling temporary file path: `<target>.<suffix>.<uuid>`.
 pub fn temp_path_with_suffix(target: &Path, suffix: &str) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
@@ -494,5 +603,23 @@ mod tests {
 
         let err = extract_tar_gz_safe(&tar_gz_path, &extract_dir).unwrap_err();
         assert!(matches!(err, KosterError::ArchiveError(_)));
+    }
+
+    #[test]
+    fn filter_xdg_data_dirs_removes_appdir_prefix_and_keeps_system_and_flatpak_dirs() {
+        let appdir = "/tmp/.mount_KosterAbCdEf";
+        let raw = "/tmp/.mount_KosterAbCdEf/usr/share:/tmp/.mount_KosterAbCdEf:/home/user/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share";
+        let cleaned = filter_xdg_data_dirs_for_appdir(raw, appdir);
+        assert_eq!(
+            cleaned,
+            "/home/user/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"
+        );
+
+        // Trailing slash in APPDIR should work identically, and unrelated prefixes with same start stay intact
+        let raw_similar = "/tmp/.mount_KosterAbCdEf/usr/share:/tmp/.mount_KosterAbCdEf2/share:/usr/share";
+        assert_eq!(
+            filter_xdg_data_dirs_for_appdir(raw_similar, "/tmp/.mount_KosterAbCdEf/"),
+            "/tmp/.mount_KosterAbCdEf2/share:/usr/share"
+        );
     }
 }

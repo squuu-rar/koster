@@ -228,6 +228,26 @@ pub fn recommend_ram_mb(total_ram_mb: u64, is_modded: bool) -> u32 {
     capped.clamp(512, 16384) as u32
 }
 
+/// Computes recommended heap memory (MB) taking heavy modpacks (`>= 150` active mods) into account.
+///
+/// For `>= 150` active mods on systems with `>= 14 GiB` RAM, recommends at least `8192 MB`
+/// (8 GiB), while never exceeding 60% of total RAM and always leaving at least 4 GiB for the OS.
+pub fn recommend_ram_mb_for_mods(
+    total_ram_mb: u64,
+    is_modded: bool,
+    active_mods_count: usize,
+) -> u32 {
+    let base = u64::from(recommend_ram_mb(total_ram_mb, is_modded || active_mods_count > 0));
+    if active_mods_count >= 150 && total_ram_mb >= 14336 {
+        let max_60pct = (total_ram_mb * 60 / 100) / 256 * 256;
+        let leave_4gb = total_ram_mb.saturating_sub(4096) / 256 * 256;
+        let heavy_cap = max_60pct.min(leave_4gb);
+        let boosted = base.max(8192_u64.min(heavy_cap));
+        return boosted.clamp(512, 16384) as u32;
+    }
+    base as u32
+}
+
 /// Selects optimal JVM GC flags tailored strictly to Java major version, cores, and RAM.
 pub fn recommend_jvm_args(
     required_java_major: u32,
@@ -421,8 +441,21 @@ pub fn build_optimization_plan(
     required_java_major: u32,
     is_modded: bool,
 ) -> OptimizationPlan {
+    build_optimization_plan_with_mods(hw, mc_version, required_java_major, is_modded, 0)
+}
+
+/// Builds a complete optimization plan tailored to host hardware, MC version, Java version,
+/// mod loader state, and active mod count (boosting heavy 150+ modpacks to 8 GiB on 14+ GiB hosts).
+pub fn build_optimization_plan_with_mods(
+    hw: &HardwareProfile,
+    mc_version: &str,
+    required_java_major: u32,
+    is_modded: bool,
+    active_mods_count: usize,
+) -> OptimizationPlan {
     let tier = classify_hardware(hw);
-    let recommended_ram_mb = recommend_ram_mb(hw.total_ram_mb, is_modded);
+    let recommended_ram_mb =
+        recommend_ram_mb_for_mods(hw.total_ram_mb, is_modded, active_mods_count);
     let recommended_jvm_args =
         recommend_jvm_args(required_java_major, hw.logical_cores, recommended_ram_mb);
     let prefer_discrete_gpu = hw.has_hybrid_graphics;
@@ -444,13 +477,22 @@ pub fn build_optimization_plan(
         .map(|(_, v)| v.as_str())
         .unwrap_or("12");
 
-    let mut summary_notes = vec![
-        format!("Уровень устройства: {}", tier.label()),
+    let ram_note = if active_mods_count >= 150 {
+        format!(
+            "RAM: {recommended_ram_mb} МБ (из {} МБ системной ОЗУ, тяжёлый модпак: {active_mods_count} модов)",
+            hw.total_ram_mb
+        )
+    } else {
         format!(
             "RAM: {recommended_ram_mb} МБ (из {} МБ системной ОЗУ{})",
             hw.total_ram_mb,
             if is_modded { ", с учётом модов" } else { "" }
-        ),
+        )
+    };
+
+    let mut summary_notes = vec![
+        format!("Уровень устройства: {}", tier.label()),
+        ram_note,
         format!("Сборщик мусора: {gc_label}"),
         format!("Прорисовка: {render_dist} чанков (адаптировано под MC {mc_version})"),
     ];
@@ -577,7 +619,16 @@ pub fn apply_optimization_to_instance(
     let mut config = mgr.get(instance_id)?;
     let is_modded = !matches!(config.loader, ModLoader::Vanilla);
     let required_java = estimate_java_major_for_mc(&config.mc_version);
-    let plan = build_optimization_plan(hw, &config.mc_version, required_java, is_modded);
+    let active_mods_count = crate::mods::list_installed_mods(mgr, instance_id)
+        .map(|list| list.into_iter().filter(|e| e.enabled).count())
+        .unwrap_or(0);
+    let plan = build_optimization_plan_with_mods(
+        hw,
+        &config.mc_version,
+        required_java,
+        is_modded,
+        active_mods_count,
+    );
 
     let game_dir = mgr.game_dir(instance_id)?;
     fs::create_dir_all(&game_dir)?;
@@ -1142,5 +1193,22 @@ soundCategory_master:0.5
             version: String::new(),
         };
         assert!(!backup.is_up_to_date_for(&changed_loader));
+    }
+
+    #[test]
+    fn recommend_ram_boosts_heavy_modpacks_safely() {
+        // 16 GiB RAM: normal modded gets 6144 MB, 150+ mods gets boosted to 8192 MB (<= 60% and >= 4 GiB OS reserve)
+        assert_eq!(recommend_ram_mb_for_mods(16384, true, 40), 6144);
+        assert_eq!(recommend_ram_mb_for_mods(16384, true, 150), 8192);
+        assert_eq!(recommend_ram_mb_for_mods(16384, true, 503), 8192);
+
+        // 14 GiB RAM (14336 MB): 60% is 8448 MB, leaving 4 GiB is 10240 MB -> safely gets 8192 MB
+        assert_eq!(recommend_ram_mb_for_mods(14336, true, 200), 8192);
+
+        // 12 GiB RAM (< 14 GiB): stays within standard 55% safe cap (6144 MB)
+        assert_eq!(recommend_ram_mb_for_mods(12288, true, 200), 6144);
+
+        // 32 GiB RAM: already 8192 MB
+        assert_eq!(recommend_ram_mb_for_mods(32768, true, 300), 8192);
     }
 }

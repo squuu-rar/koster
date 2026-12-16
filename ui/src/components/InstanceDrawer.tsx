@@ -1524,6 +1524,25 @@ export function InstanceDrawer({
                   <span className="text-xs text-slate-400">МБ</span>
                 </div>
               )}
+              {instance.mods_count >= 150 &&
+                (useCustomMem ? memoryMb : config.default_memory_mb) < 6144 && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/14 border border-amber-400/35 px-2.5 py-1.5 text-[11px] text-amber-200">
+                    <span className="flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      Для 150+ модов рекомендуем 8 ГБ ОЗУ
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUseCustomMem(true);
+                        setMemoryMb(8192);
+                      }}
+                      className="px-2 py-0.5 rounded-md bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/40 text-amber-100 font-semibold shrink-0 cursor-pointer"
+                    >
+                      Поставить 8 ГБ
+                    </button>
+                  </div>
+                )}
             </div>
 
             {/* JVM & Java */}

@@ -15,7 +15,8 @@ pub use conflicts::{
 };
 pub use curseforge::{
     CfFileInfo, CfModSummary, check_curseforge_updates, curseforge_file_page_url,
-    fetch_curseforge_file_changelog, fetch_curseforge_files_batch, fetch_curseforge_mods_batch,
+    curseforge_files_list_url, fetch_curseforge_file_changelog, fetch_curseforge_files_batch,
+    fetch_curseforge_mods_batch,
     fetch_curseforge_project_details, fetch_curseforge_project_versions,
     install_curseforge_content, install_curseforge_mod, install_curseforge_specific_file,
     loader_to_curseforge_type, resolve_curseforge_api_key, search_curseforge,

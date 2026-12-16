@@ -12,7 +12,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::error::{KosterError, Result};
-use crate::fs_util::{sanitize_archive_entry_path, write_json_atomic};
+use crate::fs_util::{
+    sanitize_archive_entry_path, strip_appimage_env_from_tokio, write_json_atomic,
+};
 use crate::minecraft::fabric::{
     LoaderProfileOverlay, MavenCoordinate, resolve_single_library,
 };
@@ -842,6 +844,7 @@ pub async fn install_forge_like(
         .await;
 
         let mut cmd = Command::new(java_binary);
+        strip_appimage_env_from_tokio(&mut cmd);
         cmd.arg("-cp")
             .arg(&classpath)
             .arg(&main_class)

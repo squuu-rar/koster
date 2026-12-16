@@ -180,6 +180,14 @@ struct CfSingleFileResponse {
     data: CfFileRaw,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_cf_file_status() -> u32 {
+    4
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfFileRaw {
@@ -199,6 +207,10 @@ struct CfFileRaw {
     download_count: u64,
     #[serde(default)]
     download_url: Option<String>,
+    #[serde(default = "default_true")]
+    is_available: bool,
+    #[serde(default = "default_cf_file_status")]
+    file_status: u32,
     #[serde(default)]
     game_versions: Vec<String>,
     #[serde(default)]
@@ -230,6 +242,15 @@ pub struct CfFileInfo {
     pub download_url: Option<String>,
     pub sha1: Option<String>,
     pub file_length: Option<u64>,
+    pub is_available: bool,
+    pub file_status: u32,
+}
+
+impl CfFileInfo {
+    /// Returns `true` when CurseForge marks this file as archived (`fileStatus == 8`) or unavailable.
+    pub fn is_archived(&self) -> bool {
+        !self.is_available || self.file_status == 8
+    }
 }
 
 /// Compact CurseForge project summary returned by [`fetch_curseforge_mods_batch`].
@@ -273,6 +294,21 @@ pub fn curseforge_file_page_url(website_url: &str, mod_id: u64, file_id: u64) ->
     } else {
         format!("{base}/files/{file_id}")
     }
+}
+
+/// Builds the CurseForge project "All Files" page URL (`{website_url}/files/all`), used
+/// when a specific file ID was archived/deleted by the author and `/files/{file_id}` returns 404.
+pub fn curseforge_files_list_url(website_url: &str, mod_id: u64) -> String {
+    let base = if website_url.trim().is_empty() {
+        format!("https://www.curseforge.com/projects/{mod_id}")
+    } else {
+        let trimmed = website_url.trim().trim_end_matches('/');
+        match trimmed.find("/files") {
+            Some(pos) => trimmed[..pos].trim_end_matches('/').to_string(),
+            None => trimmed.to_string(),
+        }
+    };
+    format!("{base}/files/all")
 }
 
 fn extract_cf_slug_from_url(website_url: &str) -> Option<String> {
@@ -334,6 +370,8 @@ pub async fn fetch_curseforge_files_batch_with_base(
                 download_url: non_empty(f.download_url),
                 sha1,
                 file_length: f.file_length,
+                is_available: f.is_available,
+                file_status: f.file_status,
             });
         }
     }
@@ -2009,5 +2047,61 @@ mod tests {
         assert!(changelog.contains("- Fixed `gears` crash"));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn curseforge_files_list_url_and_archived_file_status() {
+        assert_eq!(
+            curseforge_files_list_url(
+                "https://www.curseforge.com/minecraft/mc-mods/book-of-dragons/",
+                991122
+            ),
+            "https://www.curseforge.com/minecraft/mc-mods/book-of-dragons/files/all"
+        );
+        assert_eq!(
+            curseforge_files_list_url(
+                "https://www.curseforge.com/minecraft/mc-mods/book-of-dragons/files/7870334",
+                991122
+            ),
+            "https://www.curseforge.com/minecraft/mc-mods/book-of-dragons/files/all"
+        );
+        assert_eq!(
+            curseforge_files_list_url("", 991122),
+            "https://www.curseforge.com/projects/991122/files/all"
+        );
+
+        let archived: CfFileRaw = serde_json::from_str(
+            r#"{
+                "id": 7870334,
+                "modId": 991122,
+                "displayName": "BookOfDragons-1.20.1-1.0.jar",
+                "fileName": "BookOfDragons-1.20.1-1.0.jar",
+                "isAvailable": false,
+                "fileStatus": 8
+            }"#,
+        )
+        .unwrap();
+        assert!(!archived.is_available);
+        assert_eq!(archived.file_status, 8);
+
+        let info_archived = CfFileInfo {
+            id: archived.id,
+            mod_id: archived.mod_id,
+            display_name: archived.display_name,
+            file_name: archived.file_name,
+            download_url: None,
+            sha1: None,
+            file_length: None,
+            is_available: archived.is_available,
+            file_status: archived.file_status,
+        };
+        assert!(info_archived.is_archived());
+
+        let normal: CfFileRaw = serde_json::from_str(
+            r#"{"id": 1, "modId": 2, "fileName": "normal.jar"}"#,
+        )
+        .unwrap();
+        assert!(normal.is_available);
+        assert_eq!(normal.file_status, 4);
     }
 }
