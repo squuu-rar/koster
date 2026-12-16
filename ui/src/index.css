@@ -1,0 +1,225 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0b0f17;
+    color: #f1f5f9;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+}
+
+/* VisionOS-inspired frosted glass surfaces for Koster 2.0 */
+.glass-surface {
+  background: rgba(14, 20, 32, 0.54);
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 22px 54px rgba(0, 0, 0, 0.48);
+}
+
+.glass-dock {
+  background: rgba(13, 18, 29, 0.70);
+  backdrop-filter: blur(28px) saturate(155%);
+  -webkit-backdrop-filter: blur(28px) saturate(155%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 24px 60px rgba(0, 0, 0, 0.58);
+}
+
+.glass-popover {
+  background: rgba(13, 18, 30, 0.90);
+  backdrop-filter: blur(28px) saturate(155%);
+  -webkit-backdrop-filter: blur(28px) saturate(155%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 24px 60px rgba(0, 0, 0, 0.62);
+}
+
+.glass-card-active {
+  border-color: rgba(245, 158, 11, 0.78);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(255, 255, 255, 0.04));
+  box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.16), 0 0 28px rgba(245, 158, 11, 0.16);
+}
+
+/* Custom thin dark-glass scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Campfire rising ember particle animation (GPU-composited transform + opacity only) */
+@keyframes ember-rise {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.7);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.9;
+  }
+  65% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(var(--ember-drift, -24px), -48vh, 0) scale(0.25);
+    opacity: 0;
+  }
+}
+
+.campfire-ember {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation-name: ember-rise;
+  animation-timing-function: ease-out;
+  animation-iteration-count: infinite;
+}
+
+.embers-paused .campfire-ember {
+  animation-play-state: paused !important;
+}
+
+/* Subtle glass drawer slide-in */
+@keyframes slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-drawer-in {
+  animation: slide-in-right 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Markdown styling inside dark glass cards */
+.koster-markdown {
+  color: #cbd5e1;
+  font-size: 0.875rem;
+  line-height: 1.65;
+}
+
+.koster-markdown h1,
+.koster-markdown h2,
+.koster-markdown h3,
+.koster-markdown h4 {
+  color: #f8fafc;
+  font-weight: 700;
+  margin-top: 1.15em;
+  margin-bottom: 0.45em;
+  line-height: 1.3;
+}
+
+.koster-markdown h1 {
+  font-size: 1.35rem;
+}
+
+.koster-markdown h2 {
+  font-size: 1.15rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding-bottom: 0.25rem;
+}
+
+.koster-markdown h3 {
+  font-size: 1rem;
+}
+
+.koster-markdown p {
+  margin-bottom: 0.7rem;
+}
+
+.koster-markdown ul,
+.koster-markdown ol {
+  padding-left: 1.35rem;
+  margin-bottom: 0.75rem;
+}
+
+.koster-markdown ul {
+  list-style-type: disc;
+}
+
+.koster-markdown ol {
+  list-style-type: decimal;
+}
+
+.koster-markdown li {
+  margin-bottom: 0.25rem;
+}
+
+.koster-markdown a {
+  color: #fbbf24;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.koster-markdown a:hover {
+  color: #fde68a;
+}
+
+.koster-markdown code {
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.8125rem;
+  color: #fde68a;
+}
+
+.koster-markdown pre {
+  background: rgba(9, 13, 22, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 0.75rem 0.95rem;
+  overflow-x: auto;
+  margin-bottom: 0.85rem;
+}
+
+.koster-markdown pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: #e2e8f0;
+}
+
+.koster-markdown blockquote {
+  border-left: 3px solid rgba(245, 158, 11, 0.65);
+  padding-left: 0.85rem;
+  color: #94a3b8;
+  margin: 0.75rem 0;
+}
+
+.koster-markdown img {
+  max-width: 100%;
+  border-radius: 10px;
+  margin: 0.6rem 0;
+}
+
+.koster-markdown hr {
+  border-color: rgba(255, 255, 255, 0.1);
+  margin: 1rem 0;
+}

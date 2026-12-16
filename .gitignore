@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+crates/koster-tauri/gen/schemas/
+
+# Frontend dependencies & build output
+ui/node_modules/
+ui/dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+
+# Local secrets & temporary files
+.env
+.env.*
+*.tmp.*
+*.part.*

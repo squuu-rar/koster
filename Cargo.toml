@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/koster-core",
+    "crates/koster-p2p",
+    "crates/koster-gui",
+    "crates/koster-tauri",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "sync", "time", "process"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "gzip", "socks", "charset", "http2", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4", "serde"] }
+directories = "6"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-util = "0.3"
+iced = { version = "0.14", features = ["tokio", "image", "svg", "markdown"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "gpu"] }
+iroh = "1.7"
+iroh-tickets = "1.0"
+tempfile = "3"

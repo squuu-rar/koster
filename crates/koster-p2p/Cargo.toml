@@ -1,0 +1,18 @@
+[package]
+name = "koster-p2p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+koster-core = { path = "../koster-core" }
+iroh.workspace = true
+iroh-tickets.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
