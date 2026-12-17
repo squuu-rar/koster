@@ -9,6 +9,7 @@ import {
   ClipboardPaste,
   Copy,
   Download,
+  ExternalLink,
   KeyRound,
   Layers,
   Loader2,
@@ -25,7 +26,7 @@ import {
   Users,
   Wifi,
 } from "lucide-react";
-import { api } from "../api";
+import { api, openExternalUrl } from "../api";
 import type {
   InstanceSummary,
   ManualDownloadItem,
@@ -1176,33 +1177,51 @@ export function FriendsView({
                           )}
 
                           <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-                            {syncReport.missing_installable.map((m) => (
-                              <div
-                                key={`${m.filename}:${m.sha1}`}
-                                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] border border-white/[0.07] text-xs"
-                              >
-                                <div className="min-w-0">
-                                  <div className="font-semibold text-white truncate">
-                                    {m.title || m.filename}
+                            {syncReport.missing_installable.map((m) => {
+                              const modUrl =
+                                m.project_id && m.source === "modrinth"
+                                  ? `https://modrinth.com/project/${m.project_id}`
+                                  : m.project_id && m.source === "curse_forge"
+                                  ? `https://www.curseforge.com/projects/${m.project_id}`
+                                  : null;
+                              return (
+                                <div
+                                  key={`${m.filename}:${m.sha1}`}
+                                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] border border-white/[0.07] text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-semibold text-white truncate">
+                                      {m.title || m.filename}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-slate-400 truncate">
+                                      {m.filename}
+                                    </div>
                                   </div>
-                                  <div className="text-[10px] font-mono text-slate-400 truncate">
-                                    {m.filename}
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-white/[0.07] text-slate-300">
+                                      {m.source === "modrinth"
+                                        ? "Modrinth"
+                                        : m.source === "curse_forge"
+                                        ? "CurseForge"
+                                        : "SHA-1"}
+                                    </span>
+                                    <span className="text-[11px] text-slate-400">
+                                      {formatBytes(m.file_size)}
+                                    </span>
+                                    {modUrl && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void openExternalUrl(modUrl)}
+                                        className="p-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.15] border border-white/10 text-slate-300 hover:text-amber-200 transition-colors cursor-pointer"
+                                        title={`Открыть страницу «${m.title || m.filename}» в браузере`}
+                                      >
+                                        <ExternalLink className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-white/[0.07] text-slate-300">
-                                    {m.source === "modrinth"
-                                      ? "Modrinth"
-                                      : m.source === "curse_forge"
-                                      ? "CurseForge"
-                                      : "SHA-1"}
-                                  </span>
-                                  <span className="text-[11px] text-slate-400">
-                                    {formatBytes(m.file_size)}
-                                  </span>
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       )}

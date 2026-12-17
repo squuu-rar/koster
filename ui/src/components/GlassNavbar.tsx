@@ -50,6 +50,7 @@ interface GlassNavbarProps {
   activeAccount: Account | null;
   hasMicrosoftClientId: boolean;
   skinUrl: string | null;
+  accountSkinUrls: Record<string, string | null>;
   skinRev: number;
   onOpenSkinModal: (accountId: string) => void;
   onOpenSettings: () => void;
@@ -75,6 +76,7 @@ export function GlassNavbar({
   activeAccount,
   hasMicrosoftClientId,
   skinUrl,
+  accountSkinUrls,
   skinRev,
   onOpenSkinModal,
   onOpenSettings,
@@ -696,11 +698,9 @@ export function GlassNavbar({
                       const isActive = activeAccount?.id === acc.id;
                       const isMs = acc.kind.type === "microsoft";
                       const isEly = acc.kind.type === "ely_by";
-                      const rowSkinUrl = acc.skin_file
-                        ? kosterUrl(`account-skin/${acc.id}`, skinRev)
-                        : isActive
-                        ? skinUrl
-                        : null;
+                      const rowSkinUrl =
+                        accountSkinUrls[acc.id] ??
+                        (acc.skin_file ? kosterUrl(`account-skin/${acc.id}`, skinRev) : null);
                       return (
                         <div
                           key={acc.id}

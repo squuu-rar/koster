@@ -105,6 +105,11 @@ export function InstancesView({
     selectedInstance !== null &&
     launchState.status !== "idle" &&
     launchState.instanceId === selectedInstance.config.id;
+  const activeLaunchInst =
+    launchState.status !== "idle"
+      ? instances.find((i) => i.config.id === launchState.instanceId) ?? null
+      : null;
+  const activeInstName = activeLaunchInst?.config.name ?? "сборка";
 
   const toggleDrawer = (tab: DrawerTab) => {
     onSetDrawerTab(drawerTab === tab ? null : tab);
@@ -221,8 +226,13 @@ export function InstancesView({
                         <span className="text-[13.5px] font-bold text-white truncate">
                           {inst.config.name}
                         </span>
-                        {isRunningThis && (
-                          <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+                        {isRunningThis && launchState.status === "preparing" && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-[10px] font-mono font-bold text-amber-200 shrink-0">
+                            {progressRatio}%
+                          </span>
+                        )}
+                        {isRunningThis && launchState.status === "running" && (
+                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
                         )}
                       </div>
                       <div className="text-[11px] text-slate-300/85 truncate">
@@ -415,8 +425,8 @@ export function InstancesView({
             </div>
           </div>
 
-          {/* Live Stage & Glowing Progress Bar along bottom edge of Launch Dock */}
-          {launchState.status === "preparing" && (
+          {/* Live Stage & Glowing Progress Bar scoped strictly to the launching/running instance */}
+          {isSelectedActive && launchState.status === "preparing" && (
             <div className="mt-2 space-y-1">
               <div className="flex items-center justify-between text-[11px] text-amber-200/90">
                 <span className="truncate">{launchState.stage}</span>
@@ -431,11 +441,33 @@ export function InstancesView({
             </div>
           )}
 
-          {launchState.status === "running" && (
+          {isSelectedActive && launchState.status === "running" && (
             <div className="mt-2 flex items-center gap-2 text-[11px] text-emerald-300">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
               <span>Minecraft запущен (PID {launchState.pid})</span>
             </div>
+          )}
+
+          {!isSelectedActive && launchState.status !== "idle" && (
+            <button
+              type="button"
+              onClick={() => onSelectInstance(launchState.instanceId)}
+              className="mt-2 w-full flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[11px] text-amber-200/90 hover:text-amber-100 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 min-w-0 truncate">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 animate-pulse ${
+                    launchState.status === "running" ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                <span className="truncate">
+                  {launchState.status === "preparing"
+                    ? `Запускается «${activeInstName}» (${progressRatio}%)`
+                    : `Запущена «${activeInstName}» (PID ${launchState.pid})`}
+                </span>
+              </span>
+              <span className="shrink-0 font-semibold text-amber-300">→ перейти</span>
+            </button>
           )}
         </div>
       )}

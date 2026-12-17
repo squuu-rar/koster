@@ -637,10 +637,10 @@ export function SettingsView({
             <button
               type="submit"
               disabled={saving}
-              className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              className="min-w-[160px] justify-center px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
             >
-              <Save className="w-4 h-4" />
-              {saving ? "Сохранение..." : "Сохранить настройки"}
+              <Save className="w-4 h-4 shrink-0" />
+              <span>{saving ? "Сохранение..." : "Сохранить настройки"}</span>
             </button>
           </div>
         </form>
@@ -657,7 +657,7 @@ export function SettingsView({
                 <p className="text-xs text-slate-400">
                   Установлена версия:{" "}
                   <span className="text-slate-200 font-semibold font-mono">
-                    Костёр v{appUpdate?.current_version ?? "1.0.5"}
+                    Костёр v{appUpdate?.current_version ?? "1.0.6"}
                   </span>
                 </p>
               </div>
@@ -667,12 +667,12 @@ export function SettingsView({
               type="button"
               disabled={appUpdateChecking || appUpdateBusy}
               onClick={() => void onCheckAppUpdate(true)}
-              className="px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/14 disabled:opacity-50 border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+              className="min-w-[188px] justify-center px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/14 disabled:opacity-50 border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               {appUpdateChecking ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
               ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
               )}
               <span>{appUpdateChecking ? "Проверка…" : "Проверить обновления"}</span>
             </button>

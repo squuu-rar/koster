@@ -68,7 +68,7 @@ export default function App() {
   const [bgRev, setBgRev] = useState(1);
   const [skinRev, setSkinRev] = useState(1);
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
-  const [activeSkinInfo, setActiveSkinInfo] = useState<AccountSkinInfo | null>(null);
+  const [accountSkinUrls, setAccountSkinUrls] = useState<Record<string, string | null>>({});
   const [skinModalAccountId, setSkinModalAccountId] = useState<string | null>(null);
   const [skinModalInfo, setSkinModalInfo] = useState<AccountSkinInfo | null>(null);
 
@@ -560,25 +560,35 @@ export default function App() {
     [accounts, config?.active_account_id]
   );
 
-  // Resolve CORS-safe koster:// skin preview for the active account (local PNG or cached Ely.by)
+  // Resolve CORS-safe koster:// skin previews in parallel for ALL accounts (local PNG, Ely.by, Microsoft)
   useEffect(() => {
-    if (!activeAccount) {
-      setActiveSkinInfo(null);
+    if (accounts.length === 0) {
+      setAccountSkinUrls({});
       return;
     }
     let cancelled = false;
-    api
-      .resolveAccountSkin(activeAccount.id)
-      .then((info) => {
-        if (!cancelled) setActiveSkinInfo(info);
+    void Promise.all(
+      accounts.map(async (acc) => {
+        try {
+          const info = await api.resolveAccountSkin(acc.id);
+          const url = info.koster_path ? kosterUrl(info.koster_path, skinRev) : null;
+          return [acc.id, url] as const;
+        } catch {
+          return [acc.id, null] as const;
+        }
       })
-      .catch(() => {
-        if (!cancelled) setActiveSkinInfo(null);
-      });
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, string | null> = {};
+      for (const [id, url] of entries) {
+        next[id] = url;
+      }
+      setAccountSkinUrls(next);
+    });
     return () => {
       cancelled = true;
     };
-  }, [activeAccount, skinRev]);
+  }, [accounts, skinRev]);
 
   // Resolve skin preview for the account currently open inside SkinModal
   const skinModalAccount = useMemo(
@@ -655,9 +665,7 @@ export default function App() {
     };
   }, [selectedInstance, setKindUpdates]);
 
-  const activeSkinUrl = activeSkinInfo?.koster_path
-    ? kosterUrl(activeSkinInfo.koster_path, skinRev)
-    : null;
+  const activeSkinUrl = activeAccount ? accountSkinUrls[activeAccount.id] ?? null : null;
 
   const handleSkinUpdated = useCallback(async () => {
     await refreshAccounts();
@@ -892,6 +900,7 @@ export default function App() {
           activeAccount={activeAccount}
           hasMicrosoftClientId={hasMsClientId}
           skinUrl={activeSkinUrl}
+          accountSkinUrls={accountSkinUrls}
           skinRev={skinRev}
           onOpenSkinModal={(accId) => setSkinModalAccountId(accId)}
           onOpenSettings={() => setActiveTab("settings")}

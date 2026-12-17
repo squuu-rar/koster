@@ -3837,7 +3837,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "koster-core"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "directories",
  "flate2",
@@ -3861,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "koster-gui"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "iced",
  "koster-core",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "koster-p2p"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "iroh",
  "iroh-tickets",
@@ -3889,7 +3889,7 @@ dependencies = [
 
 [[package]]
 name = "koster-tauri"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "directories",
  "hex",
