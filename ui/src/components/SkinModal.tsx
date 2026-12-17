@@ -1,14 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookmarkPlus,
   Box,
   Check,
+  Cloud,
+  Download,
   ExternalLink,
+  Eye,
+  FolderDown,
+  Globe,
   Layers,
   Loader2,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -21,6 +28,7 @@ import { api, kosterUrl, openExternalUrl, pickSkinPngFile } from "../api";
 import type {
   Account,
   AccountSkinInfo,
+  ElyBySkinLookup,
   InstanceSummary,
   LibrarySkinEntry,
   SkinModel,
@@ -33,12 +41,50 @@ interface SkinModalProps {
   skinRev: number;
   selectedInstance: InstanceSummary | null;
   onClose: () => void;
-  onSkinUpdated: () => Promise<void>;
+  onSkinUpdated: (forceRefreshRemote?: boolean) => Promise<void>;
   onRefreshInstances: () => Promise<void>;
   onToast: (tone: "info" | "success" | "error", text: string) => void;
 }
 
 type AnimMode = "idle" | "walk" | "paused";
+type SkinTab = "gallery" | "elyby";
+
+interface PreviewOverride {
+  url: string;
+  model: SkinModel;
+  label: string;
+  onEquip?: () => Promise<void>;
+}
+
+const RECENT_ELY_STORAGE_KEY = "koster.elyby.recentSkinNicknames";
+const POPULAR_SKIN_CHIPS = ["Notch", "Technoblade", "Dream", "Grian", "MumboJumbo", "Dinnerbone"];
+
+function loadRecentElyNicknames(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_ELY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentElyNickname(nick: string): string[] {
+  const trimmed = nick.trim();
+  if (!trimmed) return loadRecentElyNicknames();
+  const prev = loadRecentElyNicknames().filter(
+    (n) => n.toLowerCase() !== trimmed.toLowerCase()
+  );
+  const next = [trimmed, ...prev].slice(0, 6);
+  try {
+    window.localStorage.setItem(RECENT_ELY_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
 
 /** Builds a crisp classic 64x64 Minecraft Steve skin canvas for the 3D viewer when no custom skin is set. */
 let cachedSteveCanvas: HTMLCanvasElement | null = null;
@@ -105,8 +151,99 @@ function getDefaultSteveCanvas(): HTMLCanvasElement {
 }
 
 /**
+ * Generates an opaque dark-gradient + campfire spotlight canvas used as `viewer.loadBackground(...)`.
+ * Rendering an opaque WebGL scene completely prevents WebKitGTK Linux from dropping transparent
+ * WebGL canvas surfaces during hover/compositor repaints.
+ */
+function createOpaqueStageBackground(width: number, height: number): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  c.width = width;
+  c.height = height;
+  const ctx = c.getContext("2d");
+  if (!ctx) return c;
+
+  // Base vertical dark gradient matching the preview card
+  const bg = ctx.createLinearGradient(0, 0, 0, height);
+  bg.addColorStop(0, "#151d2e");
+  bg.addColorStop(0.55, "#101624");
+  bg.addColorStop(1, "#0c111c");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle warm campfire glow behind character
+  const glow = ctx.createRadialGradient(
+    width * 0.5,
+    height * 0.48,
+    10,
+    width * 0.5,
+    height * 0.48,
+    width * 0.62
+  );
+  glow.addColorStop(0, "rgba(245, 158, 11, 0.20)");
+  glow.addColorStop(0.6, "rgba(245, 158, 11, 0.05)");
+  glow.addColorStop(1, "rgba(245, 158, 11, 0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, width, height);
+
+  // Soft floor shadow ellipse below feet
+  ctx.save();
+  ctx.translate(width * 0.5, height * 0.87);
+  ctx.scale(1, 0.28);
+  const floor = ctx.createRadialGradient(0, 0, 6, 0, 0, width * 0.34);
+  floor.addColorStop(0, "rgba(0, 0, 0, 0.55)");
+  floor.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.fillStyle = floor;
+  ctx.beginPath();
+  ctx.arc(0, 0, width * 0.34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  return c;
+}
+
+/**
+ * Loads a skin PNG URL into a decoded `HTMLImageElement` via same-origin `fetch -> Blob -> objectURL`
+ * first (guaranteeing zero CORS canvas tainting on Linux WebKitGTK / macOS WKWebView / Windows WebView2),
+ * falling back to direct `Image` load if needed.
+ */
+async function loadDecodedSkinImage(
+  url: string
+): Promise<{ img: HTMLImageElement; revoke: () => void }> {
+  const decodeFromSrc = (src: string, useCors: boolean) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      if (useCors) img.crossOrigin = "anonymous";
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve(img);
+        } else {
+          reject(new Error("Empty image dimensions"));
+        }
+      };
+      img.onerror = () => reject(new Error("Failed to decode image"));
+      img.src = src;
+    });
+
+  let objectUrl: string | null = null;
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    objectUrl = URL.createObjectURL(blob);
+    const img = await decodeFromSrc(objectUrl, false);
+    const urlToRevoke = objectUrl;
+    objectUrl = null;
+    return { img, revoke: () => URL.revokeObjectURL(urlToRevoke) };
+  } catch {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    const img = await decodeFromSrc(url, true);
+    return { img, revoke: () => {} };
+  }
+}
+
+/**
  * Crisp pixel-art 2D full-body Minecraft skin canvas renderer.
- * Used for saved gallery thumbnails and as an automatic safe fallback if WebGL is unavailable.
+ * Used for saved gallery thumbnails, Ely.by skin cards, and optional 2D / non-WebGL mode.
  */
 function SkinCharacterPreview({
   skinUrl,
@@ -279,21 +416,23 @@ function SkinCharacterPreview({
       height={32 * scale}
       data-loaded={loaded ? "1" : "0"}
       style={{ imageRendering: "pixelated", width: 16 * scale, height: 32 * scale }}
-      className="drop-shadow-[0_12px_24px_rgba(0,0,0,0.65)]"
     />
   );
 }
 
 /**
  * Interactive 3D WebGL Minecraft skin viewer powered by `skinview3d`.
- * Supports 360-degree orbit drag, volumetric 2nd layer toggle, Idle/Walk/Pause animations,
- * smooth Front/Back 180-degree camera flip, clean WebGL disposal, and graceful 2D fallback.
+ * Engineered for Linux WebKitGTK stability:
+ * - Opaque WebGL background texture (never relies on transparent WebGL compositing)
+ * - Zero CSS `filter: drop-shadow` on `<canvas>` and zero ancestor `backdrop-filter`
+ * - Pre-decoded same-origin `blob:` textures so skin changes never flicker or fail CORS
+ * - Supports 360° orbit drag, volumetric 2nd layer toggle, Idle/Walk/Pause, 180° flip, and manual 2D/3D switch
  */
 function Skin3DViewer({
   skinUrl,
   model,
-  width = 236,
-  height = 286,
+  width = 248,
+  height = 272,
 }: {
   skinUrl: string | null;
   model: SkinModel;
@@ -305,18 +444,20 @@ function Skin3DViewer({
   const flipRafRef = useRef<number | null>(null);
 
   const [webglFailed, setWebglFailed] = useState(false);
+  const [prefer2d, setPrefer2d] = useState(false);
   const [animMode, setAnimMode] = useState<AnimMode>("idle");
   const [showOuterLayer, setShowOuterLayer] = useState(true);
   const [side, setSide] = useState<"front" | "back">("front");
 
-  // Keep latest outerLayer ref for async skin load completion
   const outerLayerRef = useRef(showOuterLayer);
   outerLayerRef.current = showOuterLayer;
 
-  // 1. Initialize WebGL SkinViewer once on mount & dispose cleanly on unmount
+  const use2d = webglFailed || prefer2d;
+
+  // 1. Initialize WebGL SkinViewer cleanly whenever in 3D mode
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || webglFailed) return;
+    if (!canvas || use2d) return;
 
     let viewer: SkinViewer | null = null;
     try {
@@ -326,14 +467,17 @@ function Skin3DViewer({
         height,
         zoom: 0.88,
         enableControls: true,
+        preserveDrawingBuffer: false,
         animation: new IdleAnimation(),
       });
+      viewer.loadBackground(createOpaqueStageBackground(width, height));
       viewer.controls.enableZoom = false;
       viewer.controls.enablePan = false;
       viewer.controls.enableRotate = true;
       // Start at a natural 3/4 pose so 3D depth of the 2nd layer is immediately visible
-      viewer.playerWrapper.rotation.y = 0.26;
+      viewer.playerWrapper.rotation.y = 0.28;
       viewer.playerObject.skin.setOuterLayerVisible(outerLayerRef.current);
+      viewer.setSize(width, height);
       viewerRef.current = viewer;
     } catch {
       setWebglFailed(true);
@@ -359,70 +503,67 @@ function Skin3DViewer({
       viewer?.dispose();
       viewerRef.current = null;
     };
-  }, [width, height, webglFailed]);
+  }, [width, height, use2d]);
 
-  // 2. Load skin texture & arm geometry model reactively
+  // 2. Load skin texture & arm geometry model safely via pre-decoded HTMLImageElement
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || viewer.disposed || webglFailed) return;
+    if (!viewer || viewer.disposed || use2d) return;
 
     const svModel = model === "slim" ? "slim" : "default";
     let cancelled = false;
 
-    const applyOuter = () => {
-      if (!cancelled && viewerRef.current && !viewerRef.current.disposed) {
-        viewerRef.current.playerObject.skin.setOuterLayerVisible(outerLayerRef.current);
-        viewerRef.current.render();
+    const applySkinSource = (source: HTMLImageElement | HTMLCanvasElement) => {
+      const v = viewerRef.current;
+      if (cancelled || !v || v.disposed) return;
+      try {
+        v.loadSkin(source, { model: svModel });
+        v.playerObject.skin.setOuterLayerVisible(outerLayerRef.current);
+        v.render();
+      } catch {
+        v.loadSkin(getDefaultSteveCanvas(), { model: svModel });
+        v.playerObject.skin.setOuterLayerVisible(outerLayerRef.current);
+        v.render();
       }
     };
 
     if (!skinUrl) {
-      viewer.loadSkin(getDefaultSteveCanvas(), { model: svModel });
-      applyOuter();
+      applySkinSource(getDefaultSteveCanvas());
       return;
     }
 
-    void viewer
-      .loadSkin(skinUrl, { model: svModel })
-      .then(applyOuter)
-      .catch(async () => {
-        // WebKitGTK / WKWebView fallback: load via fetch -> same-origin blob: URL to avoid custom-scheme canvas tainting
-        let objectUrl: string | null = null;
+    // Ensure mannequin is never blank while the very first async fetch runs
+    if (!viewer.playerObject.skin.visible) {
+      applySkinSource(getDefaultSteveCanvas());
+    }
+
+    void loadDecodedSkinImage(skinUrl)
+      .then(({ img, revoke }) => {
         try {
-          const resp = await fetch(skinUrl);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const blob = await resp.blob();
-          if (cancelled || !viewerRef.current || viewerRef.current.disposed) return;
-          objectUrl = URL.createObjectURL(blob);
-          await viewerRef.current.loadSkin(objectUrl, { model: svModel });
-          applyOuter();
-        } catch {
-          if (!cancelled && viewerRef.current && !viewerRef.current.disposed) {
-            viewerRef.current.loadSkin(getDefaultSteveCanvas(), { model: svModel });
-            applyOuter();
-          }
+          applySkinSource(img);
         } finally {
-          if (objectUrl) URL.revokeObjectURL(objectUrl);
+          revoke();
         }
-      });
+      })
+      .catch(() => applySkinSource(getDefaultSteveCanvas()));
 
     return () => {
       cancelled = true;
     };
-  }, [skinUrl, model, webglFailed]);
+  }, [skinUrl, model, use2d]);
 
   // 3. Toggle volumetric 2nd skin layer (hat, jacket, sleeves, pants)
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || viewer.disposed) return;
+    if (!viewer || viewer.disposed || use2d) return;
     viewer.playerObject.skin.setOuterLayerVisible(showOuterLayer);
     viewer.render();
-  }, [showOuterLayer]);
+  }, [showOuterLayer, use2d]);
 
   // 4. Switch animation mode: Idle / Walking / Paused
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || viewer.disposed) return;
+    if (!viewer || viewer.disposed || use2d) return;
     if (animMode === "idle") {
       viewer.animation = new IdleAnimation();
     } else if (animMode === "walk") {
@@ -434,7 +575,7 @@ function Skin3DViewer({
       viewer.playerObject.skin.resetJoints();
       viewer.render();
     }
-  }, [animMode]);
+  }, [animMode, use2d]);
 
   // Smooth 180-degree flip between Front and Back
   const handleToggleSide = () => {
@@ -442,17 +583,15 @@ function Skin3DViewer({
     setSide(nextSide);
 
     const viewer = viewerRef.current;
-    if (!viewer || viewer.disposed) return;
+    if (!viewer || viewer.disposed || use2d) return;
 
     if (flipRafRef.current !== null) {
       window.cancelAnimationFrame(flipRafRef.current);
       flipRafRef.current = null;
     }
 
-    // Smoothly rotate playerWrapper by 180 deg toward target orientation
     const startY = viewer.playerWrapper.rotation.y;
-    const baseTarget = nextSide === "front" ? 0.26 : Math.PI + 0.26;
-    // Pick shortest equivalent angle delta
+    const baseTarget = nextSide === "front" ? 0.28 : Math.PI + 0.28;
     let delta = ((baseTarget - startY + Math.PI) % (2 * Math.PI)) - Math.PI;
     if (delta < -Math.PI) delta += 2 * Math.PI;
     const endY = startY + delta;
@@ -479,13 +618,116 @@ function Skin3DViewer({
     flipRafRef.current = window.requestAnimationFrame(step);
   };
 
-  if (webglFailed) {
-    return (
-      <div className="w-full flex flex-col items-center gap-3">
-        <div className="relative z-10 py-1">
-          <SkinCharacterPreview skinUrl={skinUrl} model={model} side={side} scale={6} />
-        </div>
-        <div className="relative z-10 flex items-center gap-1 bg-black/40 rounded-xl p-1 border border-white/10">
+  return (
+    <div className="w-full flex flex-col items-center gap-2.5">
+      {/* Stage Canvas Frame (strictly isolated GPU layer, zero CSS filter on WebGL canvas) */}
+      <div
+        className="relative rounded-xl overflow-hidden border border-white/[0.08] bg-[#101624] flex items-center justify-center"
+        style={{ width, height, isolation: "isolate", transform: "translateZ(0)" }}
+      >
+        {use2d ? (
+          <div className="w-full h-full flex items-center justify-center bg-gradient-to-b from-[#151d2e] via-[#101624] to-[#0c111c]">
+            <SkinCharacterPreview skinUrl={skinUrl} model={model} side={side} scale={6.5} />
+          </div>
+        ) : (
+          <canvas
+            ref={canvasRef}
+            width={width}
+            height={height}
+            className="block cursor-grab active:cursor-grabbing select-none"
+            style={{ width, height }}
+          />
+        )}
+
+        {/* Compact 3D / 2D view mode switch */}
+        {!webglFailed && (
+          <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-lg bg-black/55 border border-white/12 p-0.5">
+            <button
+              type="button"
+              onClick={() => setPrefer2d(false)}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
+                !prefer2d ? "bg-amber-500 text-slate-950" : "text-slate-300 hover:text-white"
+              }`}
+            >
+              3D
+            </button>
+            <button
+              type="button"
+              onClick={() => setPrefer2d(true)}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
+                prefer2d ? "bg-amber-500 text-slate-950" : "text-slate-300 hover:text-white"
+              }`}
+            >
+              2D
+            </button>
+          </div>
+        )}
+      </div>
+
+      {!use2d ? (
+        <>
+          <div className="text-[10px] text-slate-400/85">
+            Потяните мышкой для вращения на 360°
+          </div>
+
+          {/* Animation Mode Switch: Idle / Walk / Pause */}
+          <div className="w-full grid grid-cols-3 gap-1 bg-black/40 rounded-xl p-1 border border-white/10">
+            {(
+              [
+                { id: "idle", label: "Покой", icon: Sparkles },
+                { id: "walk", label: "Ходьба", icon: Play },
+                { id: "paused", label: "Пауза", icon: Pause },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = animMode === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setAnimMode(item.id)}
+                  className={`py-1 px-1.5 rounded-lg text-[10.5px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    active
+                      ? "bg-amber-500/25 text-amber-200 border border-amber-400/35"
+                      : "border border-transparent text-slate-400 hover:text-white"
+                  }`}
+                >
+                  <Icon className="w-3 h-3 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Front/Back 180° Flip + 2nd Layer Volumetric Toggle */}
+          <div className="w-full grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={handleToggleSide}
+              className="py-1.5 px-2 rounded-xl bg-black/40 hover:bg-white/[0.1] border border-white/10 text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              title="Плавно развернуть персонажа на 180°"
+            >
+              <RefreshCw className="w-3 h-3 text-amber-300 shrink-0" />
+              <span>{side === "front" ? "Спереди → Сзади" : "Сзади → Спереди"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowOuterLayer((v) => !v)}
+              className={`py-1.5 px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                showOuterLayer
+                  ? "bg-amber-500/20 border-amber-400/40 text-amber-100"
+                  : "bg-black/40 border-white/10 text-slate-400 hover:text-slate-200"
+              }`}
+              title="Показать или скрыть объёмный 2-й слой скина (шляпа, волосы, куртка, рукава)"
+            >
+              <Layers className="w-3 h-3 shrink-0" />
+              <span>2-й слой: {showOuterLayer ? "Вкл" : "Выкл"}</span>
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="flex items-center gap-1 bg-black/40 rounded-xl p-1 border border-white/10">
           <button
             type="button"
             onClick={() => setSide("front")}
@@ -505,81 +747,7 @@ function Skin3DViewer({
             Сзади
           </button>
         </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="w-full flex flex-col items-center gap-2.5">
-      <div className="relative z-10 flex items-center justify-center">
-        <canvas
-          ref={canvasRef}
-          width={width}
-          height={height}
-          className="cursor-grab active:cursor-grabbing drop-shadow-[0_14px_28px_rgba(0,0,0,0.65)] select-none"
-          style={{ width, height }}
-        />
-      </div>
-
-      <div className="relative z-10 text-[10px] text-slate-400/80">
-        Потяните мышкой для вращения на 360°
-      </div>
-
-      {/* Animation Mode Switch: Idle / Walk / Pause */}
-      <div className="relative z-10 w-full grid grid-cols-3 gap-1 bg-black/40 rounded-xl p-1 border border-white/10">
-        {(
-          [
-            { id: "idle", label: "Покой", icon: Sparkles },
-            { id: "walk", label: "Ходьба", icon: Play },
-            { id: "paused", label: "Пауза", icon: Pause },
-          ] as const
-        ).map((item) => {
-          const Icon = item.icon;
-          const active = animMode === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setAnimMode(item.id)}
-              className={`py-1 px-1.5 rounded-lg text-[10.5px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
-                active
-                  ? "bg-amber-500/25 text-amber-200 border border-amber-400/35"
-                  : "border border-transparent text-slate-400 hover:text-white"
-              }`}
-            >
-              <Icon className="w-3 h-3 shrink-0" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Front/Back 180° Flip + 2nd Layer Volumetric Toggle */}
-      <div className="relative z-10 w-full grid grid-cols-2 gap-1.5">
-        <button
-          type="button"
-          onClick={handleToggleSide}
-          className="py-1.5 px-2 rounded-xl bg-black/40 hover:bg-white/[0.1] border border-white/10 text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-          title="Плавно развернуть персонажа на 180°"
-        >
-          <RefreshCw className="w-3 h-3 text-amber-300 shrink-0" />
-          <span>{side === "front" ? "Спереди → Сзади" : "Сзади → Спереди"}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setShowOuterLayer((v) => !v)}
-          className={`py-1.5 px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-            showOuterLayer
-              ? "bg-amber-500/20 border-amber-400/40 text-amber-100"
-              : "bg-black/40 border-white/10 text-slate-400 hover:text-slate-200"
-          }`}
-          title="Показать или скрыть объёмный 2-й слой скина (шляпа, волосы, куртка, рукава)"
-        >
-          <Layers className="w-3 h-3 shrink-0" />
-          <span>2-й слой: {showOuterLayer ? "Вкл" : "Выкл"}</span>
-        </button>
-      </div>
+      )}
     </div>
   );
 }
@@ -594,19 +762,39 @@ export function SkinModal({
   onRefreshInstances,
   onToast,
 }: SkinModalProps) {
+  const [rightTab, setRightTab] = useState<SkinTab>("gallery");
   const [library, setLibrary] = useState<LibrarySkinEntry[]>([]);
   const [libLoading, setLibLoading] = useState(true);
   const [model, setModel] = useState<SkinModel>(skinInfo?.model ?? account.skin_model ?? "classic");
   const [busy, setBusy] = useState(false);
+  const [refreshingRemote, setRefreshingRemote] = useState(false);
   const [cslInstalled, setCslInstalled] = useState<boolean | null>(null);
   const [cslBusy, setCslBusy] = useState(false);
   const [has3dSkins, setHas3dSkins] = useState<boolean | null>(null);
   const [layers3dBusy, setLayers3dBusy] = useState(false);
   const [libRev, setLibRev] = useState(1);
 
+  // Live 3D "Try On" preview override (does not alter equipped skin until user clicks "Надеть")
+  const [previewOverride, setPreviewOverride] = useState<PreviewOverride | null>(null);
+
+  // Ely.by skin lookup state
+  const [elyQuery, setElyQuery] = useState("");
+  const [elySearching, setElySearching] = useState(false);
+  const [elyResult, setElyResult] = useState<ElyBySkinLookup | null>(null);
+  const [elyResultRev, setElyResultRev] = useState(1);
+  const [elyError, setElyError] = useState<string | null>(null);
+  const [recentElyNicks, setRecentElyNicks] = useState<string[]>(() => loadRecentElyNicknames());
+
   const isEly = account.kind.type === "ely_by";
   const isMs = account.kind.type === "microsoft";
-  const previewUrl = skinInfo?.koster_path ? kosterUrl(skinInfo.koster_path, skinRev) : null;
+  const equippedUrl = skinInfo?.koster_path ? kosterUrl(skinInfo.koster_path, skinRev) : null;
+  const remoteSkinUrl = skinInfo?.remote_koster_path
+    ? kosterUrl(skinInfo.remote_koster_path, skinRev)
+    : null;
+  const remoteSkinModel: SkinModel = skinInfo?.remote_model ?? model;
+
+  const activeViewerUrl = previewOverride ? previewOverride.url : equippedUrl;
+  const activeViewerModel = previewOverride ? previewOverride.model : model;
 
   useEffect(() => {
     setModel(skinInfo?.model ?? account.skin_model ?? "classic");
@@ -665,9 +853,25 @@ export function SkinModal({
     setBusy(true);
     try {
       await api.uploadAccountSkin(account.id, file, model);
+      setPreviewOverride(null);
       await onSkinUpdated();
       await loadLibrary();
       onToast("success", `Скин загружен и применён к «${account.username}»!`);
+    } catch (err) {
+      onToast("error", String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickupDownloads = async () => {
+    setBusy(true);
+    try {
+      await api.pickupDownloadedSkin(account.id, model);
+      setPreviewOverride(null);
+      await onSkinUpdated();
+      await loadLibrary();
+      onToast("success", `Свежий PNG-скин подхвачен из «Загрузок» и надет на «${account.username}»!`);
     } catch (err) {
       onToast("error", String(err));
     } finally {
@@ -679,6 +883,7 @@ export function SkinModal({
     setBusy(true);
     try {
       await api.selectLibrarySkin(account.id, filename, model);
+      setPreviewOverride(null);
       await onSkinUpdated();
       onToast("success", `Скин выбран для «${account.username}»`);
     } catch (err) {
@@ -690,6 +895,9 @@ export function SkinModal({
 
   const handleChangeModel = async (nextModel: SkinModel) => {
     setModel(nextModel);
+    if (previewOverride) {
+      setPreviewOverride({ ...previewOverride, model: nextModel });
+    }
     try {
       await api.setAccountSkinModel(account.id, nextModel);
       await onSkinUpdated();
@@ -698,19 +906,51 @@ export function SkinModal({
     }
   };
 
-  const handleClearSkin = async () => {
+  const handleUseRemoteCloudSkin = async () => {
     setBusy(true);
     try {
       await api.clearAccountSkin(account.id);
-      await onSkinUpdated();
+      setPreviewOverride(null);
+      await onSkinUpdated(false);
       onToast(
-        "info",
+        "success",
         isMs
-          ? "Локальный скин сброшен — снова используется официальный скин Microsoft"
+          ? "Включён официальный скин Microsoft"
           : isEly
-          ? "Локальный скин сброшен — снова используется скин Ely.by"
+          ? `Включён скин профиля Ely.by (${account.username})`
           : "Скин сброшен на стандартный"
       );
+    } catch (err) {
+      onToast("error", String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefreshRemoteCloudSkin = async () => {
+    setRefreshingRemote(true);
+    try {
+      await onSkinUpdated(true);
+      setPreviewOverride(null);
+      onToast(
+        "success",
+        isEly
+          ? `Скин профиля Ely.by для «${account.username}» обновлён с сервера!`
+          : "Официальный скин Microsoft обновлён!"
+      );
+    } catch (err) {
+      onToast("error", String(err));
+    } finally {
+      setRefreshingRemote(false);
+    }
+  };
+
+  const handleSaveRemoteToLibrary = async () => {
+    setBusy(true);
+    try {
+      const entry = await api.saveAccountRemoteSkinToLibrary(account.id);
+      await loadLibrary();
+      onToast("success", `Облачный скин сохранён в вашу галерею как «${entry.display_name}»`);
     } catch (err) {
       onToast("error", String(err));
     } finally {
@@ -725,6 +965,59 @@ export function SkinModal({
       onToast("info", "Скин удалён из галереи");
     } catch (err) {
       onToast("error", String(err));
+    }
+  };
+
+  const handleLookupElyBy = async (overrideNick?: string) => {
+    const target = (overrideNick ?? elyQuery).trim();
+    if (!target) {
+      setElyError("Введите ник игрока на Ely.by");
+      return;
+    }
+    if (overrideNick !== undefined) {
+      setElyQuery(target);
+    }
+    setElySearching(true);
+    setElyError(null);
+    try {
+      const found = await api.lookupElyBySkin(target);
+      const nextRev = elyResultRev + 1;
+      setElyResultRev(nextRev);
+      setElyResult(found);
+      setRecentElyNicks(saveRecentElyNickname(found.nickname));
+      const foundUrl = kosterUrl(found.koster_path, nextRev);
+      setPreviewOverride({
+        url: foundUrl,
+        model: found.model,
+        label: `Ely.by · ${found.nickname}`,
+        onEquip: async () => {
+          await handleImportElySkin(found.nickname, true);
+        },
+      });
+    } catch (err) {
+      setElyError(String(err));
+      setElyResult(null);
+    } finally {
+      setElySearching(false);
+    }
+  };
+
+  const handleImportElySkin = async (nickname: string, applyNow: boolean) => {
+    setBusy(true);
+    try {
+      const entry = await api.importElyBySkin(account.id, nickname, applyNow);
+      await loadLibrary();
+      if (applyNow) {
+        setPreviewOverride(null);
+        await onSkinUpdated();
+        onToast("success", `Скин «${nickname}» с Ely.by сохранён в галерею и надет!`);
+      } else {
+        onToast("success", `Скин «${nickname}» с Ely.by добавлен в галерею (${entry.display_name})`);
+      }
+    } catch (err) {
+      onToast("error", String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -769,28 +1062,37 @@ export function SkinModal({
 
   const sourceBadge =
     skinInfo?.source === "local"
-      ? { label: "Свой файл (.png)", cls: "bg-amber-500/20 border-amber-400/40 text-amber-200" }
+      ? { label: "Локальный скин", cls: "bg-amber-500/20 border-amber-400/40 text-amber-200" }
       : skinInfo?.source === "microsoft"
-      ? { label: "Официальный скин Microsoft", cls: "bg-sky-500/20 border-sky-400/40 text-sky-200" }
+      ? { label: "Официальный Microsoft", cls: "bg-sky-500/20 border-sky-400/40 text-sky-200" }
       : skinInfo?.source === "ely_by"
       ? { label: "Скин Ely.by", cls: "bg-emerald-500/20 border-emerald-400/40 text-emerald-200" }
       : { label: "Стандартный Steve", cls: "bg-white/10 border-white/15 text-slate-300" };
 
+  const isCloudSkinActive =
+    (isEly && skinInfo?.source === "ely_by") || (isMs && skinInfo?.source === "microsoft");
+
+  const elyResultUrl = useMemo(
+    () => (elyResult ? kosterUrl(elyResult.koster_path, elyResultRev) : null),
+    [elyResult, elyResultRev]
+  );
+
   return (
+    /* Solid translucent overlay WITHOUT backdrop-blur so WebKitGTK WebGL never loses its swapchain */
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[min(52rem,94vw)] max-h-[90vh] rounded-[22px] glass-popover flex flex-col overflow-hidden"
+        className="w-full max-w-[min(56rem,95vw)] max-h-[91vh] rounded-[22px] bg-[#0e1422] border border-white/15 shadow-[0_28px_72px_rgba(0,0,0,0.82)] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-3 shrink-0 bg-[#111829]">
           <div className="flex items-center gap-3 min-w-0">
-            <SkinHeadAvatar skinUrl={previewUrl} size={36} />
+            <SkinHeadAvatar skinUrl={equippedUrl} size={36} />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-base font-bold text-white truncate">
                   Скин игрока · {account.username}
                 </h2>
@@ -799,7 +1101,7 @@ export function SkinModal({
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Интерактивный 3D-просмотр с объёмным 2-м слоем · загрузите PNG (64×64 / 64×32 / HD)
+                3D-просмотр с объёмным 2-м слоем · локальные PNG и скины с Ely.by в одном окне
               </p>
             </div>
           </div>
@@ -813,18 +1115,50 @@ export function SkinModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 md:grid-cols-[292px_1fr] gap-5">
-          {/* Left: Interactive 3D Skin Viewer & Actions */}
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 md:grid-cols-[296px_1fr] gap-5">
+          {/* Left: Interactive 3D Skin Viewer & Arm Model Controls */}
           <div className="flex flex-col items-center gap-3">
-            <div className="w-full rounded-2xl bg-gradient-to-b from-[#151d2e] via-[#101624] to-[#0b0f17] border border-white/10 p-3.5 flex flex-col items-center relative overflow-hidden">
-              <div
-                className="absolute inset-0 pointer-events-none"
-                style={{
-                  background:
-                    "radial-gradient(circle at 50% 52%, rgba(245, 158, 11, 0.16), transparent 65%)",
-                }}
+            {/* Active Preview Banner when "trying on" a skin before equipping */}
+            {previewOverride && (
+              <div className="w-full rounded-xl bg-amber-500/15 border border-amber-400/40 px-3 py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] uppercase tracking-wider font-bold text-amber-300">
+                    Примерка 3D
+                  </div>
+                  <div className="text-xs font-semibold text-white truncate">
+                    {previewOverride.label}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {previewOverride.onEquip && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void previewOverride.onEquip?.()}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
+                    >
+                      Надеть
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPreviewOverride(null)}
+                    className="p-1 rounded-lg bg-black/40 hover:bg-white/15 text-slate-300 hover:text-white cursor-pointer"
+                    title="Вернуть просмотр текущего скина"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="w-full rounded-2xl bg-[#111829] border border-white/10 p-3 flex flex-col items-center">
+              <Skin3DViewer
+                skinUrl={activeViewerUrl}
+                model={activeViewerModel}
+                width={252}
+                height={268}
               />
-              <Skin3DViewer skinUrl={previewUrl} model={model} width={236} height={276} />
             </div>
 
             {/* Arm Model Switch */}
@@ -835,7 +1169,7 @@ export function SkinModal({
                   type="button"
                   onClick={() => void handleChangeModel("classic")}
                   className={`py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                    model === "classic"
+                    activeViewerModel === "classic"
                       ? "bg-white/14 text-white"
                       : "text-slate-400 hover:text-slate-200"
                   }`}
@@ -846,7 +1180,7 @@ export function SkinModal({
                   type="button"
                   onClick={() => void handleChangeModel("slim")}
                   className={`py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                    model === "slim"
+                    activeViewerModel === "slim"
                       ? "bg-white/14 text-white"
                       : "text-slate-400 hover:text-slate-200"
                   }`}
@@ -856,45 +1190,459 @@ export function SkinModal({
               </div>
             </div>
 
-            {/* Primary Upload / Reset Buttons */}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleUploadSkin}
-              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Upload className="w-4 h-4" />
-              {busy ? "Загрузка..." : "Загрузить скин (.png)…"}
-            </button>
-
-            {account.skin_file && (
+            {/* Primary Upload & Downloads Pickup */}
+            <div className="w-full grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleClearSkin}
+                onClick={() => void handleUploadSkin()}
+                className="py-2.5 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span>{busy ? "Загрузка…" : "Файл PNG…"}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handlePickupDownloads()}
+                className="py-2.5 px-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-50 border border-white/12 text-slate-100 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                title="Автоматически подхватить последний скачанный PNG-скин из папки «Загрузки»"
+              >
+                <FolderDown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>Из Загрузок</span>
+              </button>
+            </div>
+
+            {account.skin_file && !isEly && !isMs && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleUseRemoteCloudSkin()}
                 className="w-full py-2 rounded-xl bg-white/[0.06] hover:bg-red-500/20 border border-white/10 text-slate-300 hover:text-red-200 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                {isEly ? "Вернуть скин с Ely.by" : "Сбросить скин"}
-              </button>
-            )}
-
-            {isEly && (
-              <button
-                type="button"
-                onClick={() => void openExternalUrl("https://ely.by/skins")}
-                className="w-full py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                Каталог скинов Ely.by
+                <span>Сбросить на Steve</span>
               </button>
             )}
           </div>
 
-          {/* Right: Skin Wardrobe + In-game Sync & 3D Skin Layers */}
-          <div className="flex flex-col gap-4 min-w-0">
-            {/* In-game sync status card */}
-            <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3.5 space-y-2.5">
+          {/* Right: Unified Tabbed Wardrobe (My Gallery + Ely.by Skins) & In-Game Sync */}
+          <div className="flex flex-col gap-3.5 min-w-0">
+            {/* Compact Tab Switcher: My Gallery | Ely.by Skins */}
+            <div className="grid grid-cols-2 gap-1.5 bg-black/40 rounded-xl p-1 border border-white/10 shrink-0">
+              <button
+                type="button"
+                onClick={() => setRightTab("gallery")}
+                className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                  rightTab === "gallery"
+                    ? "bg-amber-500/25 text-amber-100 border border-amber-400/40"
+                    : "border border-transparent text-slate-400 hover:text-white"
+                }`}
+              >
+                <User className="w-3.5 h-3.5 shrink-0" />
+                <span>Мои скины ({library.length + (isEly || isMs ? 1 : 0)})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRightTab("elyby")}
+                className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                  rightTab === "elyby"
+                    ? "bg-emerald-500/25 text-emerald-100 border border-emerald-400/40"
+                    : "border border-transparent text-slate-400 hover:text-white"
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5 shrink-0" />
+                <span>Скины Ely.by</span>
+              </button>
+            </div>
+
+            {rightTab === "gallery" ? (
+              <div className="flex flex-col gap-3.5 min-w-0">
+                {/* Pinned Native Cloud Skin Card (Ely.by / Microsoft) — ALWAYS visible so it NEVER disappears! */}
+                {(isEly || isMs) && (
+                  <div
+                    className={`rounded-2xl border p-3.5 flex flex-col sm:flex-row items-center gap-3.5 transition-colors ${
+                      isCloudSkinActive
+                        ? "bg-emerald-500/12 border-emerald-400/45"
+                        : "bg-white/[0.04] border-white/12 hover:border-emerald-400/35"
+                    }`}
+                  >
+                    <div className="h-24 w-16 shrink-0 flex items-center justify-center rounded-xl bg-black/35 border border-white/10">
+                      <SkinCharacterPreview
+                        skinUrl={remoteSkinUrl}
+                        model={remoteSkinModel}
+                        side="front"
+                        scale={2.6}
+                      />
+                    </div>
+
+                    <div className="flex-1 min-w-0 text-center sm:text-left space-y-1.5">
+                      <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap">
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-white">
+                          <Cloud className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          {isEly ? `Мой скин Ely.by (${account.username})` : "Мой скин Microsoft"}
+                        </span>
+                        {isCloudSkinActive && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold">
+                            <Check className="w-2.5 h-2.5" /> Надет
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400 leading-snug">
+                        {isEly
+                          ? "Автоматически подгружается с профиля Ely.by через authlib-injector и виден другим игрокам."
+                          : "Официальный скин вашего лицензионного профиля Minecraft."}
+                      </p>
+
+                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 pt-0.5">
+                        {!isCloudSkinActive && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleUseRemoteCloudSkin()}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-[11px] font-bold cursor-pointer transition-colors"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Надеть {isEly ? "с Ely.by" : "Microsoft"}</span>
+                          </button>
+                        )}
+                        {remoteSkinUrl && !isCloudSkinActive && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewOverride({
+                                url: remoteSkinUrl,
+                                model: remoteSkinModel,
+                                label: isEly ? `Ely.by · ${account.username}` : "Microsoft",
+                                onEquip: handleUseRemoteCloudSkin,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                            title="Примерить на 3D-модели"
+                          >
+                            <Eye className="w-3 h-3 text-amber-300" />
+                            <span>3D</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={refreshingRemote}
+                          onClick={() => void handleRefreshRemoteCloudSkin()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] disabled:opacity-50 border border-white/10 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                          title="Загрузить обновлённый скин с сервера Ely.by"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 text-emerald-300 ${refreshingRemote ? "animate-spin" : ""}`}
+                          />
+                          <span>Обновить</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleSaveRemoteToLibrary()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] disabled:opacity-50 border border-white/10 text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                          title="Сохранить копию облачного скина в локальную галерею"
+                        >
+                          <BookmarkPlus className="w-3 h-3 text-amber-300" />
+                          <span>В галерею</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Saved Local Skins Gallery */}
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                      Локальная галерея ({library.length})
+                    </div>
+                    <span className="text-[11px] text-slate-500">
+                      «3D» — примерить · «Надеть» — применить
+                    </span>
+                  </div>
+
+                  {libLoading ? (
+                    <div className="py-8 text-center text-xs text-slate-400">
+                      Загрузка галереи...
+                    </div>
+                  ) : library.length === 0 ? (
+                    <div className="rounded-2xl bg-black/25 border border-dashed border-white/12 py-8 px-5 text-center space-y-2">
+                      <User className="w-7 h-7 text-slate-500 mx-auto" />
+                      <div className="text-sm font-semibold text-slate-200">
+                        В локальной галерее пока нет скинов
+                      </div>
+                      <p className="text-xs text-slate-400 max-w-sm mx-auto">
+                        Загрузите PNG-файл слева или найдите любой скин по нику на вкладке «Скины Ely.by».
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {library.map((item) => {
+                        const url = kosterUrl(
+                          `library-skin/${encodeURIComponent(item.filename)}`,
+                          libRev
+                        );
+                        const isEquipped =
+                          skinInfo?.source === "local" &&
+                          skinInfo.active_library_filename === item.filename;
+                        const isPreviewing = previewOverride?.url === url;
+
+                        return (
+                          <div
+                            key={item.filename}
+                            className={`group relative rounded-xl border p-2.5 transition-colors flex flex-col items-center gap-2 ${
+                              isEquipped
+                                ? "bg-amber-500/12 border-amber-400/55"
+                                : isPreviewing
+                                ? "bg-sky-500/10 border-sky-400/50"
+                                : "bg-white/[0.04] hover:bg-white/[0.08] border-white/10 hover:border-amber-400/40"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewOverride({
+                                  url,
+                                  model,
+                                  label: item.display_name,
+                                  onEquip: () => handleSelectLibrary(item.filename),
+                                })
+                              }
+                              className="w-full flex flex-col items-center gap-1.5 cursor-pointer"
+                              title="Примерить в 3D"
+                            >
+                              <div className="h-24 flex items-center justify-center">
+                                <SkinCharacterPreview
+                                  skinUrl={url}
+                                  model={model}
+                                  side="front"
+                                  scale={2.7}
+                                />
+                              </div>
+                              <div className="w-full text-center">
+                                <div className="text-xs font-semibold text-white truncate">
+                                  {item.display_name}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {item.width}×{item.height}
+                                </div>
+                              </div>
+                            </button>
+
+                            <div className="w-full flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSelectLibrary(item.filename)}
+                                className={`flex-1 py-1 px-2 rounded-lg text-[10.5px] font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
+                                  isEquipped
+                                    ? "bg-emerald-500/25 text-emerald-200 border border-emerald-400/40"
+                                    : "bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-400/30"
+                                }`}
+                              >
+                                <Check className="w-3 h-3 shrink-0" />
+                                <span>{isEquipped ? "Надет" : "Надеть"}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewOverride({
+                                    url,
+                                    model,
+                                    label: item.display_name,
+                                    onEquip: () => handleSelectLibrary(item.filename),
+                                  })
+                                }
+                                className="py-1 px-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.16] border border-white/10 text-slate-200 text-[10.5px] font-semibold flex items-center justify-center cursor-pointer transition-colors"
+                                title="Примерить в 3D без сохранения"
+                              >
+                                <Eye className="w-3 h-3 text-amber-300" />
+                              </button>
+                            </div>
+
+                            {/* `invisible group-hover:visible` avoids WebKitGTK opacity-transition layer churn */}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteLibraryItem(item.filename)}
+                              className="absolute top-2 right-2 p-1 rounded-lg bg-black/65 text-slate-400 hover:text-red-300 hover:bg-red-500/25 invisible group-hover:visible cursor-pointer"
+                              title="Удалить из галереи"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* Tab 2: Ely.by Skin Finder, Quick Imports & Official Catalog Workflow */
+              <div className="flex flex-col gap-3.5 min-w-0">
+                {/* Search Skin by Nickname on Ely.by */}
+                <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Search className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Найти скин по нику Ely.by / Minecraft</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Введите любой ник — скин сразу появится на 3D-модели слева, его можно надеть или сохранить в галерею в 1 клик.
+                    </p>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleLookupElyBy();
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={elyQuery}
+                      onChange={(e) => setElyQuery(e.target.value)}
+                      placeholder="Например: SQU, Technoblade, Dream…"
+                      className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-black/45 border border-white/12 focus:border-emerald-400/60 focus:outline-none text-xs text-white placeholder:text-slate-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={elySearching || !elyQuery.trim()}
+                      className="min-w-[96px] justify-center px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                    >
+                      {elySearching ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      <span>{elySearching ? "Поиск…" : "Найти"}</span>
+                    </button>
+                  </form>
+
+                  {/* Recent / Quick Nickname Chips */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10.5px] text-slate-500 mr-0.5">Быстрый поиск:</span>
+                    {(recentElyNicks.length > 0 ? recentElyNicks : POPULAR_SKIN_CHIPS).map((nick) => (
+                      <button
+                        key={nick}
+                        type="button"
+                        disabled={elySearching}
+                        onClick={() => void handleLookupElyBy(nick)}
+                        className="px-2 py-0.5 rounded-lg bg-white/[0.06] hover:bg-emerald-500/20 border border-white/10 hover:border-emerald-400/40 text-[11px] font-medium text-slate-200 cursor-pointer transition-colors"
+                      >
+                        {nick}
+                      </button>
+                    ))}
+                  </div>
+
+                  {elyError && (
+                    <div className="rounded-xl bg-red-500/12 border border-red-400/35 px-3 py-2 text-xs text-red-200">
+                      {elyError}
+                    </div>
+                  )}
+
+                  {elyResult && elyResultUrl && (
+                    <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3 flex items-center gap-3.5">
+                      <div className="h-24 w-16 shrink-0 flex items-center justify-center rounded-xl bg-black/40 border border-white/10">
+                        <SkinCharacterPreview
+                          skinUrl={elyResultUrl}
+                          model={elyResult.model}
+                          side="front"
+                          scale={2.6}
+                        />
+                      </div>
+
+                      <div className="flex-1 min-w-0 space-y-1.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-bold text-white truncate">
+                            {elyResult.nickname}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-black/40 border border-white/12 text-[10px] font-semibold text-slate-300">
+                            {elyResult.width}×{elyResult.height} ·{" "}
+                            {elyResult.model === "slim" ? "Alex (3 px)" : "Steve (4 px)"}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleImportElySkin(elyResult.nickname, true)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-[11px] font-bold cursor-pointer transition-colors"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Надеть сейчас</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleImportElySkin(elyResult.nickname, false)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] disabled:opacity-50 border border-white/12 text-white text-[11px] font-semibold cursor-pointer transition-colors"
+                          >
+                            <Download className="w-3.5 h-3.5 text-emerald-300" />
+                            <span>В мою галерею</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Official Ely.by Catalog 1-click Workflow */}
+                <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <Globe className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>Каталог скинов на сайте Ely.by</span>
+                  </div>
+                  <p className="text-[11.5px] text-slate-300 leading-relaxed">
+                    Откройте каталог на <strong>ely.by/skins</strong> — вы можете либо надеть скин прямо на свой аккаунт Ely.by (чтобы его видели все игроки), либо скачать любой PNG-файл и подхватить его сюда за 1 клик.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void openExternalUrl("https://ely.by/skins")}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-100 font-semibold text-xs transition-colors cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Открыть каталог Ely.by</span>
+                    </button>
+
+                    {isEly && (
+                      <button
+                        type="button"
+                        disabled={refreshingRemote}
+                        onClick={() => void handleRefreshRemoteCloudSkin()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-50 border border-white/12 text-white font-semibold text-xs transition-colors cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 text-emerald-300 ${refreshingRemote ? "animate-spin" : ""}`}
+                        />
+                        <span>Обновить мой скин с Ely.by</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handlePickupDownloads()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/18 hover:bg-amber-500/28 disabled:opacity-50 border border-amber-400/35 text-amber-100 font-semibold text-xs transition-colors cursor-pointer"
+                    >
+                      <FolderDown className="w-3.5 h-3.5 text-amber-300" />
+                      <span>Подхватить PNG из Загрузок</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* In-game Sync & 3D Skin Layers Card (always visible below tabs) */}
+            <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3.5 space-y-2.5 mt-auto">
               <div className="flex items-center gap-2 text-xs font-bold text-white">
                 <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>Как скин работает в Minecraft</span>
@@ -923,7 +1671,7 @@ export function SkinModal({
                     <button
                       type="button"
                       disabled={cslBusy}
-                      onClick={handleInstallCsl}
+                      onClick={() => void handleInstallCsl()}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50 transition-colors"
                     >
                       <Sparkles className="w-3.5 h-3.5" />
@@ -967,76 +1715,6 @@ export function SkinModal({
                   <p className="text-[11px] text-slate-400 leading-relaxed">
                     Делает все дополнительные пиксели скина (ушки, волосы, одежду) объёмными 3D-вокселями прямо внутри Minecraft.
                   </p>
-                </div>
-              )}
-            </div>
-
-            {/* Saved Local Skins Gallery */}
-            <div className="flex-1 flex flex-col gap-2.5 min-h-0">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Моя галерея скинов ({library.length})
-                </div>
-                <span className="text-[11px] text-slate-500">Кликните по скину, чтобы надеть</span>
-              </div>
-
-              {libLoading ? (
-                <div className="py-10 text-center text-xs text-slate-400">Загрузка галереи...</div>
-              ) : library.length === 0 ? (
-                <div className="rounded-2xl bg-black/25 border border-dashed border-white/12 py-10 px-5 text-center space-y-2.5">
-                  <User className="w-8 h-8 text-slate-500 mx-auto" />
-                  <div className="text-sm font-semibold text-slate-200">
-                    В галерее пока нет сохранённых скинов
-                  </div>
-                  <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                    Нажмите «Загрузить скин (.png)…» слева — каждый загруженный файл сохранится здесь, чтобы быстро переключать скины в 1 клик.
-                  </p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {library.map((item) => {
-                    const url = kosterUrl(
-                      `library-skin/${encodeURIComponent(item.filename)}`,
-                      libRev
-                    );
-                    return (
-                      <div
-                        key={item.filename}
-                        className="group relative rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 hover:border-amber-400/45 p-2.5 transition-colors flex flex-col items-center gap-2"
-                      >
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleSelectLibrary(item.filename)}
-                          className="w-full flex flex-col items-center gap-2 cursor-pointer disabled:opacity-50"
-                        >
-                          <div className="h-24 flex items-center justify-center">
-                            <SkinCharacterPreview skinUrl={url} model={model} side="front" scale={2.8} />
-                          </div>
-                          <div className="w-full text-center">
-                            <div className="text-xs font-semibold text-white truncate">
-                              {item.display_name}
-                            </div>
-                            <div className="text-[10px] text-slate-400">
-                              {item.width}×{item.height}
-                            </div>
-                          </div>
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-200 text-[10px] font-semibold">
-                            <Check className="w-2.5 h-2.5" /> Выбрать
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteLibraryItem(item.filename)}
-                          className="absolute top-2 right-2 p-1 rounded-lg bg-black/50 text-slate-400 hover:text-red-300 hover:bg-red-500/25 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                          title="Удалить из галереи"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    );
-                  })}
                 </div>
               )}
             </div>

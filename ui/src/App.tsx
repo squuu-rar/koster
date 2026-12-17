@@ -667,10 +667,21 @@ export default function App() {
 
   const activeSkinUrl = activeAccount ? accountSkinUrls[activeAccount.id] ?? null : null;
 
-  const handleSkinUpdated = useCallback(async () => {
-    await refreshAccounts();
-    setSkinRev((r) => r + 1);
-  }, [refreshAccounts]);
+  const handleSkinUpdated = useCallback(
+    async (forceRefreshRemote = false) => {
+      await refreshAccounts();
+      if (forceRefreshRemote && skinModalAccountId) {
+        try {
+          const fresh = await api.resolveAccountSkin(skinModalAccountId, true);
+          setSkinModalInfo(fresh);
+        } catch {
+          // ignore
+        }
+      }
+      setSkinRev((r) => r + 1);
+    },
+    [refreshAccounts, skinModalAccountId]
+  );
 
   const handleClearInstanceBgFromSettings = useCallback(
     async (instanceId: string) => {

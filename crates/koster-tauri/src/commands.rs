@@ -22,22 +22,24 @@ use koster_core::{
     fetch_curseforge_file_changelog, fetch_curseforge_project_details,
     fetch_curseforge_project_versions, fetch_fabric_loaders, fetch_forge_versions,
     fetch_modrinth_project_details, fetch_modrinth_project_versions, fetch_neoforge_versions,
-    fetch_version_manifest, find_and_attach_modpack_cover_by_name, has_3d_skin_layers,
-    has_custom_skin_loader, import_external_profile, import_world_from_folder,
-    import_world_from_zip, index_untracked_content, inspect_custom_minecraft_folder,
-    inspect_modpack_archive, install_3d_skin_layers_mod, install_curseforge_content,
-    install_curseforge_pack_from_file,
+    fetch_version_manifest, find_and_attach_modpack_cover_by_name,
+    find_recent_downloaded_skin_png, has_3d_skin_layers, has_custom_skin_loader,
+    import_external_profile, import_world_from_folder, import_world_from_zip,
+    index_untracked_content, inspect_custom_minecraft_folder, inspect_modpack_archive,
+    install_3d_skin_layers_mod, install_curseforge_content, install_curseforge_pack_from_file,
     install_curseforge_specific_file, install_modpack_from_catalog, install_modrinth_project,
     install_modrinth_specific_version, install_mrpack_from_file, install_optimization_mods,
     install_skins_mod_preset, is_predominantly_cyrillic, list_installed_content,
     list_instance_worlds, list_library_skins, load_optimization_backup,
-    lookup_modrinth_files_by_sha1, poll_device_code_and_authenticate,
-    read_cached_image_if_present, remove_content, resolve_curseforge_api_key,
-    resolve_microsoft_client_id, revert_optimization_for_instance, run_launch_pipeline,
+    lookup_modrinth_files_by_sha1, matching_library_skin_for_account,
+    poll_device_code_and_authenticate, read_cached_image_if_present, refresh_cached_image_bytes,
+    remove_content, resolve_curseforge_api_key, resolve_microsoft_client_id,
+    revert_optimization_for_instance, run_launch_pipeline, save_skin_bytes_to_library,
     scan_and_pickup_manual_downloads, search_curseforge, search_modrinth,
-    select_account_skin_from_library, select_optimization_mod_slugs, set_account_skin_from_file,
-    set_account_skin_model, set_global_background, start_device_code_flow,
-    strip_appimage_env_from_std, toggle_content, translate_markdown_to_ru, translate_text_to_ru,
+    select_account_skin_from_library, select_optimization_mod_slugs, set_account_skin_from_bytes,
+    set_account_skin_from_file, set_account_skin_model, set_global_background,
+    start_device_code_flow, strip_appimage_env_from_std, toggle_content,
+    translate_markdown_to_ru, translate_text_to_ru, validate_minecraft_skin_png,
 };
 use koster_p2p::{
     ClientSession, ClientStatusSnapshot, HostSession, HostStartConfig, HostStatusSnapshot,
@@ -2366,11 +2368,93 @@ struct ElyBySkinMetadata {
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountSkinInfo {
     pub account_id: Uuid,
-    /// `"local"`, `"ely_by"`, or `"default"`
+    /// `"local"`, `"ely_by"`, `"microsoft"`, or `"default"`
     pub source: String,
     /// Path relative to `koster://localhost/`, e.g. `"account-skin/<uuid>"` or `"cached-image/<sha256>"`
     pub koster_path: Option<String>,
     pub model: SkinModel,
+    /// Filename inside `<data_dir>/skins/library/` matching the active local skin, if any.
+    pub active_library_filename: Option<String>,
+    /// Cached `koster://` path of the account's native Ely.by / Microsoft skin —
+    /// always populated when available, even while a local skin override is active.
+    pub remote_koster_path: Option<String>,
+    pub remote_model: Option<SkinModel>,
+    pub remote_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElyBySkinLookup {
+    pub nickname: String,
+    pub koster_path: String,
+    pub model: SkinModel,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn parse_elyby_skin_model(meta: Option<&ElyBySkinMetadata>) -> SkinModel {
+    if meta
+        .and_then(|m| m.model.as_deref())
+        .is_some_and(|m| m.eq_ignore_ascii_case("slim"))
+    {
+        SkinModel::Slim
+    } else {
+        SkinModel::Classic
+    }
+}
+
+async fn resolve_remote_account_skin(
+    state: &AppState,
+    acc: &Account,
+    force_refresh: bool,
+) -> (Option<String>, Option<SkinModel>, Option<String>) {
+    if matches!(acc.kind, AccountKind::ElyBy { .. }) {
+        let http = state.http_client().await;
+        let url = format!(
+            "https://skinsystem.ely.by/textures/{}",
+            koster_core::percent_encode(acc.username.trim())
+        );
+        if let Ok(resp) = http.get_json::<ElyByTexturesResp>(&url).await
+            && let Some(skin) = resp.skin
+        {
+            let model = parse_elyby_skin_model(skin.metadata.as_ref());
+            let fetched = if force_refresh {
+                refresh_cached_image_bytes(&http, &state.paths, &skin.url, MAX_ICON_BYTES).await
+            } else {
+                fetch_cached_image_bytes(&http, &state.paths, &skin.url, MAX_ICON_BYTES).await
+            };
+            if fetched.is_ok() {
+                let sha = sha256_url_hex(&skin.url);
+                return (
+                    Some(format!("cached-image/{sha}")),
+                    Some(model),
+                    Some("ely_by".to_string()),
+                );
+            }
+        }
+    }
+
+    if let AccountKind::Microsoft {
+        official_skin_url: Some(skin_url),
+        ..
+    } = &acc.kind
+    {
+        let http = state.http_client().await;
+        let fetched = if force_refresh {
+            refresh_cached_image_bytes(&http, &state.paths, skin_url, MAX_ICON_BYTES).await
+        } else {
+            fetch_cached_image_bytes(&http, &state.paths, skin_url, MAX_ICON_BYTES).await
+        };
+        if fetched.is_ok() {
+            let sha = sha256_url_hex(skin_url);
+            return (
+                Some(format!("cached-image/{sha}")),
+                Some(acc.skin_model),
+                Some("microsoft".to_string()),
+            );
+        }
+    }
+
+    (None, None, None)
 }
 
 #[tauri::command]
@@ -2397,72 +2481,53 @@ pub async fn fetch_elyby_skin_url_cmd(
 pub async fn resolve_account_skin_cmd(
     state: State<'_, AppState>,
     account_id: Uuid,
+    force_refresh: Option<bool>,
 ) -> Result<AccountSkinInfo, String> {
     let Some(acc) = state.accounts.read().await.get(account_id).cloned() else {
         return Err("Аккаунт не найден".to_string());
     };
 
-    if account_skin_path(&state.paths, &acc).is_some() {
+    let (remote_koster_path, remote_model, remote_source) =
+        resolve_remote_account_skin(&state, &acc, force_refresh.unwrap_or(false)).await;
+
+    let paths_for_local = state.paths.clone();
+    let acc_for_local = acc.clone();
+    let (has_local, active_library_filename) = tokio::task::spawn_blocking(move || {
+        let has_local = account_skin_path(&paths_for_local, &acc_for_local).is_some();
+        let matched = if has_local {
+            matching_library_skin_for_account(&paths_for_local, &acc_for_local)
+        } else {
+            None
+        };
+        (has_local, matched)
+    })
+    .await
+    .unwrap_or((false, None));
+
+    if has_local {
         return Ok(AccountSkinInfo {
             account_id: acc.id,
             source: "local".to_string(),
             koster_path: Some(format!("account-skin/{}", acc.id)),
             model: acc.skin_model,
+            active_library_filename,
+            remote_koster_path,
+            remote_model,
+            remote_source,
         });
     }
 
-    if matches!(acc.kind, AccountKind::ElyBy { .. }) {
-        let http = state.http_client().await;
-        let url = format!(
-            "https://skinsystem.ely.by/textures/{}",
-            koster_core::percent_encode(acc.username.trim())
-        );
-        if let Ok(resp) = http.get_json::<ElyByTexturesResp>(&url).await
-            && let Some(skin) = resp.skin
-        {
-            let model = if skin
-                .metadata
-                .as_ref()
-                .and_then(|m| m.model.as_deref())
-                .is_some_and(|m| m.eq_ignore_ascii_case("slim"))
-            {
-                SkinModel::Slim
-            } else {
-                SkinModel::Classic
-            };
-            if fetch_cached_image_bytes(&http, &state.paths, &skin.url, MAX_ICON_BYTES)
-                .await
-                .is_ok()
-            {
-                let sha = sha256_url_hex(&skin.url);
-                return Ok(AccountSkinInfo {
-                    account_id: acc.id,
-                    source: "ely_by".to_string(),
-                    koster_path: Some(format!("cached-image/{sha}")),
-                    model,
-                });
-            }
-        }
-    }
-
-    if let AccountKind::Microsoft {
-        official_skin_url: Some(skin_url),
-        ..
-    } = &acc.kind
-    {
-        let http = state.http_client().await;
-        if fetch_cached_image_bytes(&http, &state.paths, skin_url, MAX_ICON_BYTES)
-            .await
-            .is_ok()
-        {
-            let sha = sha256_url_hex(skin_url);
-            return Ok(AccountSkinInfo {
-                account_id: acc.id,
-                source: "microsoft".to_string(),
-                koster_path: Some(format!("cached-image/{sha}")),
-                model: acc.skin_model,
-            });
-        }
+    if let (Some(r_path), Some(r_source)) = (remote_koster_path.clone(), remote_source.clone()) {
+        return Ok(AccountSkinInfo {
+            account_id: acc.id,
+            source: r_source,
+            koster_path: Some(r_path),
+            model: remote_model.unwrap_or(acc.skin_model),
+            active_library_filename: None,
+            remote_koster_path,
+            remote_model,
+            remote_source,
+        });
     }
 
     Ok(AccountSkinInfo {
@@ -2470,6 +2535,10 @@ pub async fn resolve_account_skin_cmd(
         source: "default".to_string(),
         koster_path: None,
         model: acc.skin_model,
+        active_library_filename: None,
+        remote_koster_path: None,
+        remote_model: None,
+        remote_source: None,
     })
 }
 
@@ -2669,6 +2738,188 @@ pub async fn delete_library_skin_cmd(
     })
     .await
     .map_err(|e| format!("Сбой фоновой задачи: {e}"))?
+}
+
+#[tauri::command]
+pub async fn lookup_elyby_skin_cmd(
+    state: State<'_, AppState>,
+    nickname: String,
+) -> Result<ElyBySkinLookup, String> {
+    let trimmed = nickname.trim();
+    if trimmed.is_empty() {
+        return Err("Введите ник игрока на Ely.by".to_string());
+    }
+    let http = state.http_client().await;
+    let url = format!(
+        "https://skinsystem.ely.by/textures/{}",
+        koster_core::percent_encode(trimmed)
+    );
+    let resp = http
+        .get_json::<ElyByTexturesResp>(&url)
+        .await
+        .map_err(|_| format!("Скин для ника «{trimmed}» не найден на Ely.by"))?;
+    let Some(skin) = resp.skin else {
+        return Err(format!("У игрока «{trimmed}» не установлен скин на Ely.by"));
+    };
+    let model = parse_elyby_skin_model(skin.metadata.as_ref());
+    let bytes = refresh_cached_image_bytes(&http, &state.paths, &skin.url, MAX_ICON_BYTES)
+        .await
+        .map_err(|e| format!("Не удалось скачать текстуру скина с Ely.by: {e}"))?;
+    let (width, height) = validate_minecraft_skin_png(&bytes).map_err(|e| e.to_string())?;
+    let sha = sha256_url_hex(&skin.url);
+
+    Ok(ElyBySkinLookup {
+        nickname: trimmed.to_string(),
+        koster_path: format!("cached-image/{sha}"),
+        model,
+        width,
+        height,
+    })
+}
+
+#[tauri::command]
+pub async fn import_elyby_skin_cmd(
+    state: State<'_, AppState>,
+    account_id: Uuid,
+    nickname: String,
+    apply_to_account: bool,
+) -> Result<LibrarySkinEntry, String> {
+    let trimmed = nickname.trim();
+    if trimmed.is_empty() {
+        return Err("Введите ник игрока на Ely.by".to_string());
+    }
+    let http = state.http_client().await;
+    let url = format!(
+        "https://skinsystem.ely.by/textures/{}",
+        koster_core::percent_encode(trimmed)
+    );
+    let resp = http
+        .get_json::<ElyByTexturesResp>(&url)
+        .await
+        .map_err(|_| format!("Скин для ника «{trimmed}» не найден на Ely.by"))?;
+    let Some(skin) = resp.skin else {
+        return Err(format!("У игрока «{trimmed}» не установлен скин на Ely.by"));
+    };
+    let model = parse_elyby_skin_model(skin.metadata.as_ref());
+    let bytes = refresh_cached_image_bytes(&http, &state.paths, &skin.url, MAX_ICON_BYTES)
+        .await
+        .map_err(|e| format!("Не удалось скачать текстуру скина с Ely.by: {e}"))?;
+    let (width, height) = validate_minecraft_skin_png(&bytes).map_err(|e| e.to_string())?;
+    let size_bytes = bytes.len() as u64;
+
+    let stem = format!("ely_{trimmed}");
+    let paths = state.paths.clone();
+
+    if apply_to_account {
+        let mut store = state.accounts.read().await.clone();
+        let (updated_store, lib_filename) = tokio::task::spawn_blocking(move || {
+            let (_acc, lib_name) = set_account_skin_from_bytes(
+                &paths,
+                &mut store,
+                account_id,
+                &stem,
+                &bytes,
+                model,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((store, lib_name))
+        })
+        .await
+        .map_err(|e| format!("Сбой фоновой задачи: {e}"))??;
+
+        *state.accounts.write().await = updated_store;
+        let display_name = std::path::Path::new(&lib_filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&lib_filename)
+            .replace(['_', '-'], " ");
+        return Ok(LibrarySkinEntry {
+            filename: lib_filename,
+            display_name,
+            width,
+            height,
+            size_bytes,
+        });
+    }
+
+    tokio::task::spawn_blocking(move || {
+        save_skin_bytes_to_library(&paths, &stem, &bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Сбой фоновой задачи: {e}"))?
+}
+
+#[tauri::command]
+pub async fn save_account_remote_skin_to_library_cmd(
+    state: State<'_, AppState>,
+    account_id: Uuid,
+) -> Result<LibrarySkinEntry, String> {
+    let Some(acc) = state.accounts.read().await.get(account_id).cloned() else {
+        return Err("Аккаунт не найден".to_string());
+    };
+
+    let http = state.http_client().await;
+    let (skin_url, stem) = match &acc.kind {
+        AccountKind::ElyBy { .. } => {
+            let url = format!(
+                "https://skinsystem.ely.by/textures/{}",
+                koster_core::percent_encode(acc.username.trim())
+            );
+            let resp = http
+                .get_json::<ElyByTexturesResp>(&url)
+                .await
+                .map_err(|_| "Не удалось загрузить текущий скин с Ely.by".to_string())?;
+            let Some(skin) = resp.skin else {
+                return Err("На вашем профиле Ely.by сейчас не установлен скин".to_string());
+            };
+            (skin.url, format!("{}_ely", acc.username.trim()))
+        }
+        AccountKind::Microsoft {
+            official_skin_url: Some(url),
+            ..
+        } => (url.clone(), format!("{}_mojang", acc.username.trim())),
+        _ => {
+            return Err("У этого аккаунта нет облачного скина Ely.by или Microsoft".to_string());
+        }
+    };
+
+    let bytes = refresh_cached_image_bytes(&http, &state.paths, &skin_url, MAX_ICON_BYTES)
+        .await
+        .map_err(|e| format!("Не удалось скачать текстуру скина: {e}"))?;
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        save_skin_bytes_to_library(&paths, &stem, &bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Сбой фоновой задачи: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pickup_downloaded_skin_cmd(
+    state: State<'_, AppState>,
+    account_id: Uuid,
+    model: SkinModel,
+) -> Result<Account, String> {
+    let paths = state.paths.clone();
+    let mut store = state.accounts.read().await.clone();
+    let (updated_store, updated_acc) = tokio::task::spawn_blocking(move || {
+        let dirs = default_download_dirs();
+        let Some(found) = find_recent_downloaded_skin_png(&dirs, 20 * 60) else {
+            return Err(
+                "В папке «Загрузки» не найден свежий PNG-скин Minecraft (64×64 / 64×32 за последние 20 минут). Скачайте скин с Ely.by или выберите файл вручную."
+                    .to_string(),
+            );
+        };
+        let (acc, _lib) =
+            set_account_skin_from_file(&paths, &mut store, account_id, &found, model)
+                .map_err(|e| e.to_string())?;
+        Ok::<_, String>((store, acc))
+    })
+    .await
+    .map_err(|e| format!("Сбой фоновой задачи: {e}"))??;
+
+    *state.accounts.write().await = updated_store;
+    Ok(updated_acc)
 }
 
 #[tauri::command]

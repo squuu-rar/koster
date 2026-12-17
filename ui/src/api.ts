@@ -13,6 +13,7 @@ import type {
   ClientStatusSnapshot,
   ContentKind,
   ElyByLoginResponse,
+  ElyBySkinLookup,
   ExternalDiscovery,
   ExternalProfile,
   HardwareProfile,
@@ -341,8 +342,8 @@ export const api = {
   deleteAccount: (id: string) => invoke<AppConfig>("delete_account_cmd", { id }),
   fetchElyBySkinUrl: (username: string) =>
     invoke<string | null>("fetch_elyby_skin_url_cmd", { username }),
-  resolveAccountSkin: (accountId: string) =>
-    invoke<AccountSkinInfo>("resolve_account_skin_cmd", { accountId }),
+  resolveAccountSkin: (accountId: string, forceRefresh = false) =>
+    invoke<AccountSkinInfo>("resolve_account_skin_cmd", { accountId, forceRefresh }),
   listSkinLibrary: () => invoke<LibrarySkinEntry[]>("list_skin_library_cmd"),
   uploadAccountSkin: (accountId: string, path: string, model: SkinModel) =>
     invoke<Account>("upload_account_skin_cmd", { accountId, path, model }),
@@ -354,6 +355,18 @@ export const api = {
     invoke<Account>("clear_account_skin_cmd", { accountId }),
   deleteLibrarySkin: (filename: string) =>
     invoke<void>("delete_library_skin_cmd", { filename }),
+  lookupElyBySkin: (nickname: string) =>
+    invoke<ElyBySkinLookup>("lookup_elyby_skin_cmd", { nickname }),
+  importElyBySkin: (accountId: string, nickname: string, applyToAccount: boolean) =>
+    invoke<LibrarySkinEntry>("import_elyby_skin_cmd", {
+      accountId,
+      nickname,
+      applyToAccount,
+    }),
+  saveAccountRemoteSkinToLibrary: (accountId: string) =>
+    invoke<LibrarySkinEntry>("save_account_remote_skin_to_library_cmd", { accountId }),
+  pickupDownloadedSkin: (accountId: string, model: SkinModel) =>
+    invoke<Account>("pickup_downloaded_skin_cmd", { accountId, model }),
   checkInstanceHasCsl: (instanceId: string) =>
     invoke<boolean>("check_instance_has_csl_cmd", { instanceId }),
   checkInstanceHas3dSkins: (instanceId: string) =>

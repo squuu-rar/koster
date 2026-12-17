@@ -73,8 +73,8 @@ pub use mods::{
     install_skins_mod_preset,
     is_predominantly_cyrillic, list_installed_content, list_installed_mods,
     lookup_modrinth_files_by_sha1, parse_modrinth_cdn_url, read_cached_image_if_present,
-    record_installed_content_batch, remove_content, remove_existing_project_files, remove_mod,
-    resolve_curseforge_api_key,
+    record_installed_content_batch, refresh_cached_image_bytes, remove_content,
+    remove_existing_project_files, remove_mod, resolve_curseforge_api_key,
     scan_and_pickup_manual_downloads, search_curseforge, search_modrinth,
     select_optimization_mod_slugs, toggle_content, toggle_mod, translate_markdown_to_ru,
     translate_text_to_ru,
@@ -93,8 +93,10 @@ pub use optimizer::{
 pub use paths::KosterPaths;
 pub use skins::{
     AppliedSkinMode, KOSTER_SKIN_PACK_FILENAME, LibrarySkinEntry, MAX_SKIN_BYTES,
-    account_skin_path, clear_account_skin, delete_library_skin, has_3d_skin_layers,
-    has_custom_skin_loader, is_safe_skin_filename, library_skin_path, list_library_skins,
-    parse_png_dimensions, select_account_skin_from_library, set_account_skin_from_file,
-    set_account_skin_model, sync_local_skin_for_launch, validate_minecraft_skin_png,
+    account_skin_path, clear_account_skin, delete_library_skin, find_recent_downloaded_skin_png,
+    has_3d_skin_layers, has_custom_skin_loader, is_safe_skin_filename, library_skin_path,
+    list_library_skins, matching_library_skin_for_account, parse_png_dimensions,
+    save_skin_bytes_to_library, select_account_skin_from_library, set_account_skin_from_bytes,
+    set_account_skin_from_file, set_account_skin_model, sync_local_skin_for_launch,
+    validate_minecraft_skin_png,
 };

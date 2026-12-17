@@ -30,7 +30,7 @@ pub use local::{
 };
 pub use media::{
     MAX_GALLERY_IMAGE_BYTES, MAX_ICON_BYTES, fetch_cached_image_bytes,
-    read_cached_image_if_present,
+    read_cached_image_if_present, refresh_cached_image_bytes,
 };
 pub use modpacks::{
     ManualDownloadItem, ManualPickupResult, ModpackFormat, ModpackInstallEvent,

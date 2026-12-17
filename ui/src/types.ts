@@ -112,9 +112,21 @@ export interface LibrarySkinEntry {
 
 export interface AccountSkinInfo {
   account_id: string;
-  source: "local" | "ely_by" | "default" | string;
+  source: "local" | "ely_by" | "microsoft" | "default" | string;
   koster_path: string | null;
   model: SkinModel;
+  active_library_filename?: string | null;
+  remote_koster_path?: string | null;
+  remote_model?: SkinModel | null;
+  remote_source?: "ely_by" | "microsoft" | string | null;
+}
+
+export interface ElyBySkinLookup {
+  nickname: string;
+  koster_path: string;
+  model: SkinModel;
+  width: number;
+  height: number;
 }
 
 export interface GpuInfo {

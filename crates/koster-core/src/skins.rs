@@ -164,11 +164,7 @@ pub fn list_library_skins(paths: &KosterPaths) -> Result<Vec<LibrarySkinEntry>> 
     Ok(out)
 }
 
-fn sanitize_skin_stem(source_path: &Path) -> String {
-    let raw = source_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("skin");
+fn sanitize_skin_stem_str(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_alphanumeric() || ch == '-' || ch == '_' {
@@ -185,13 +181,25 @@ fn sanitize_skin_stem(source_path: &Path) -> String {
     }
 }
 
+fn sanitize_skin_stem(source_path: &Path) -> String {
+    let raw = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("skin");
+    sanitize_skin_stem_str(raw)
+}
+
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize().into()
 }
 
-fn save_to_skin_library(paths: &KosterPaths, source_path: &Path, bytes: &[u8]) -> Result<String> {
+fn save_bytes_to_skin_library_inner(
+    paths: &KosterPaths,
+    base_stem: &str,
+    bytes: &[u8],
+) -> Result<String> {
     let lib_dir = paths.skins_library_dir();
     fs::create_dir_all(&lib_dir)?;
 
@@ -214,16 +222,76 @@ fn save_to_skin_library(paths: &KosterPaths, source_path: &Path, bytes: &[u8]) -
         }
     }
 
-    let base_stem = sanitize_skin_stem(source_path);
-    let mut candidate = format!("{base_stem}.png");
+    let safe_stem = sanitize_skin_stem_str(base_stem);
+    let mut candidate = format!("{safe_stem}.png");
     let mut idx = 2u32;
     while lib_dir.join(&candidate).exists() {
-        candidate = format!("{base_stem}-{idx}.png");
+        candidate = format!("{safe_stem}-{idx}.png");
         idx += 1;
     }
 
     write_bytes_atomic(&lib_dir.join(&candidate), bytes)?;
     Ok(candidate)
+}
+
+/// Validates PNG bytes and saves them into `<data_dir>/skins/library/` with SHA-256 deduplication.
+pub fn save_skin_bytes_to_library(
+    paths: &KosterPaths,
+    stem_hint: &str,
+    bytes: &[u8],
+) -> Result<LibrarySkinEntry> {
+    let (width, height) = validate_minecraft_skin_png(bytes)?;
+    let filename = save_bytes_to_skin_library_inner(paths, stem_hint, bytes)?;
+    let display_name = Path::new(&filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&filename)
+        .replace(['_', '-'], " ");
+    Ok(LibrarySkinEntry {
+        filename,
+        display_name,
+        width,
+        height,
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+/// Validates and installs raw Minecraft skin PNG bytes onto `account_id`,
+/// also saving a deduplicated copy into the local skin library.
+pub fn set_account_skin_from_bytes(
+    paths: &KosterPaths,
+    store: &mut AccountStore,
+    account_id: Uuid,
+    stem_hint: &str,
+    bytes: &[u8],
+    model: SkinModel,
+) -> Result<(Account, String)> {
+    validate_minecraft_skin_png(bytes)?;
+
+    let skins_dir = paths.skins_dir();
+    fs::create_dir_all(&skins_dir)?;
+
+    let acc_filename = format!("acc_{account_id}.png");
+    write_bytes_atomic(&skins_dir.join(&acc_filename), bytes)?;
+    let lib_filename = save_bytes_to_skin_library_inner(paths, stem_hint, bytes)?;
+
+    let updated = {
+        let Some(acc) = store.get_mut(account_id) else {
+            return Err(KosterError::AccountNotFound(account_id));
+        };
+        acc.skin_file = Some(acc_filename);
+        acc.skin_model = model;
+        acc.clone()
+    };
+    store.save(paths)?;
+
+    info!(
+        account = %updated.username,
+        library_file = %lib_filename,
+        model = ?model,
+        "Updated account local skin"
+    );
+    Ok((updated, lib_filename))
 }
 
 /// Validates and installs a custom PNG skin from `source_path` onto `account_id`,
@@ -249,32 +317,95 @@ pub fn set_account_skin_from_file(
     }
 
     let bytes = fs::read(source_path)?;
-    validate_minecraft_skin_png(&bytes)?;
+    let stem = sanitize_skin_stem(source_path);
+    set_account_skin_from_bytes(paths, store, account_id, &stem, &bytes, model)
+}
 
-    let skins_dir = paths.skins_dir();
-    fs::create_dir_all(&skins_dir)?;
+/// Returns the filename of the library skin whose SHA-256 matches `account`'s active local skin,
+/// if any. Used to highlight the currently equipped local skin inside the wardrobe UI.
+pub fn matching_library_skin_for_account(paths: &KosterPaths, account: &Account) -> Option<String> {
+    let active_path = account_skin_path(paths, account)?;
+    let active_bytes = fs::read(&active_path).ok()?;
+    let active_hash = sha256_bytes(&active_bytes);
 
-    let acc_filename = format!("acc_{account_id}.png");
-    write_bytes_atomic(&skins_dir.join(&acc_filename), &bytes)?;
-    let lib_filename = save_to_skin_library(paths, source_path, &bytes)?;
+    let lib_dir = paths.skins_library_dir();
+    let entries = fs::read_dir(&lib_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !is_safe_skin_filename(&fname) {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && sha256_bytes(&bytes) == active_hash
+        {
+            return Some(fname);
+        }
+    }
+    None
+}
 
-    let updated = {
-        let Some(acc) = store.get_mut(account_id) else {
-            return Err(KosterError::AccountNotFound(account_id));
+/// Scans `search_dirs` (e.g. Downloads) for the most recently modified valid Minecraft skin PNG
+/// written within `max_age_secs`.
+pub fn find_recent_downloaded_skin_png(
+    search_dirs: &[PathBuf],
+    max_age_secs: u64,
+) -> Option<PathBuf> {
+    let now = std::time::SystemTime::now();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+
+    for dir in search_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
         };
-        acc.skin_file = Some(acc_filename);
-        acc.skin_model = model;
-        acc.clone()
-    };
-    store.save(paths)?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("png") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_SKIN_BYTES as u64 {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if let Ok(age) = now.duration_since(modified)
+                && age.as_secs() > max_age_secs
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if validate_minecraft_skin_png(&bytes).is_err() {
+                continue;
+            }
+            let is_newer = match &best {
+                Some((prev_time, _)) => modified > *prev_time,
+                None => true,
+            };
+            if is_newer {
+                best = Some((modified, path));
+            }
+        }
+    }
 
-    info!(
-        account = %updated.username,
-        library_file = %lib_filename,
-        model = ?model,
-        "Updated account local skin from file"
-    );
-    Ok((updated, lib_filename))
+    best.map(|(_, path)| path)
 }
 
 /// Assigns an existing skin from `<data_dir>/skins/library/` onto `account_id`.
@@ -783,5 +914,54 @@ mod tests {
         let enabled_b = mods_dir.join("3dskinlayers-neoforge-1.8.0.jar");
         fs::write(&enabled_b, b"jar").unwrap();
         assert!(has_3d_skin_layers(&game_dir));
+    }
+
+    #[test]
+    fn bytes_skin_library_matching_and_recent_download_pickup_work() {
+        let tmp = tempdir().unwrap();
+        let paths = KosterPaths::from_root(tmp.path().to_path_buf());
+        let mut store = AccountStore::default();
+        let acc_id = store.add_offline("ElyTester").unwrap().id;
+        store.save(&paths).unwrap();
+
+        let skin_a = make_fake_png(64, 64, 11);
+        let entry = save_skin_bytes_to_library(&paths, "ely_SQU", &skin_a).unwrap();
+        assert_eq!(entry.filename, "ely_SQU.png");
+        assert_eq!(entry.width, 64);
+        assert_eq!(entry.height, 64);
+
+        // Deduplicates identical bytes even with a different hint
+        let dup = save_skin_bytes_to_library(&paths, "other_name", &skin_a).unwrap();
+        assert_eq!(dup.filename, "ely_SQU.png");
+
+        // Equipping from bytes matches library entry by SHA-256
+        let (acc, lib_name) = set_account_skin_from_bytes(
+            &paths,
+            &mut store,
+            acc_id,
+            "ely_SQU",
+            &skin_a,
+            SkinModel::Slim,
+        )
+        .unwrap();
+        assert_eq!(lib_name, "ely_SQU.png");
+        assert_eq!(
+            matching_library_skin_for_account(&paths, &acc).as_deref(),
+            Some("ely_SQU.png")
+        );
+
+        // Recent download pickup finds valid 64x64 skin and ignores non-skin 1920x1080 PNG
+        let dl_dir = tmp.path().join("Downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::write(dl_dir.join("screenshot.png"), make_fake_png(1920, 1080, 1)).unwrap();
+        fs::write(dl_dir.join("notes.txt"), b"hello").unwrap();
+        assert!(find_recent_downloaded_skin_png(std::slice::from_ref(&dl_dir), 600).is_none());
+
+        let valid_skin = dl_dir.join("cool_ely_skin.png");
+        fs::write(&valid_skin, make_fake_png(64, 64, 42)).unwrap();
+        assert_eq!(
+            find_recent_downloaded_skin_png(std::slice::from_ref(&dl_dir), 600),
+            Some(valid_skin)
+        );
     }
 }

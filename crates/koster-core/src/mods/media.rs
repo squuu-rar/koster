@@ -97,6 +97,39 @@ pub async fn fetch_cached_image_bytes(
     Ok(bytes)
 }
 
+/// Forces a fresh network download of `url` and atomically overwrites the SHA-256 disk cache entry.
+/// Useful when a user updates their skin on Ely.by / Mojang and wants immediate refresh.
+pub async fn refresh_cached_image_bytes(
+    http: &HttpClient,
+    paths: &KosterPaths,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(KosterError::InvalidConfig(
+            "Image URL cannot be empty".to_string(),
+        ));
+    }
+
+    let cache_path = cache_path_for_url(paths, trimmed);
+    let timeout = if max_bytes <= MAX_ICON_BYTES {
+        ICON_NETWORK_TIMEOUT
+    } else {
+        GALLERY_NETWORK_TIMEOUT
+    };
+
+    let bytes = http
+        .get_bytes_limited_with_timeout(trimmed, max_bytes, timeout)
+        .await?;
+    let bytes_for_save = bytes.clone();
+    let cache_for_save = cache_path.clone();
+    let _ = tokio::task::spawn_blocking(move || write_bytes_atomic(&cache_for_save, &bytes_for_save))
+        .await;
+
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
