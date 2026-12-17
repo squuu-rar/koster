@@ -356,6 +356,10 @@ export const api = {
     invoke<void>("delete_library_skin_cmd", { filename }),
   checkInstanceHasCsl: (instanceId: string) =>
     invoke<boolean>("check_instance_has_csl_cmd", { instanceId }),
+  checkInstanceHas3dSkins: (instanceId: string) =>
+    invoke<boolean>("check_instance_has_3d_skins_cmd", { instanceId }),
+  install3dSkinsMod: (instanceId: string) =>
+    invoke<InstallModOutcome>("install_3d_skins_mod_cmd", { instanceId }),
 
   // ---- External Launcher Importer ----
   discoverExternalLaunchers: () =>

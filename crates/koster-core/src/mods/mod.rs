@@ -49,7 +49,8 @@ pub use modrinth::{
 };
 pub use presets::{
     OptimizationModSpec, OptimizationModsReport, detect_conflicting_renderer,
-    install_optimization_mods, install_skins_mod_preset, select_optimization_mod_slugs,
+    install_3d_skin_layers_mod, install_optimization_mods, install_skins_mod_preset,
+    select_optimization_mod_slugs,
 };
 pub use translate::{
     is_predominantly_cyrillic, translate_markdown_to_ru, translate_text_to_ru,

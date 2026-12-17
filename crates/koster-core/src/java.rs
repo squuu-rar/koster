@@ -485,6 +485,8 @@ pub async fn ensure_java_runtime(
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&staged_java, fs::Permissions::from_mode(0o755))?;
             }
+            #[cfg(not(unix))]
+            let _ = &staged_java;
 
             if final_dir_for_move.exists() {
                 fs::remove_dir_all(&final_dir_for_move)?;

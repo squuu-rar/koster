@@ -127,6 +127,38 @@ pub struct BuildCommandParams<'a> {
     pub platform: Platform,
     pub features: &'a LaunchFeatures,
     pub hardware: Option<&'a HardwareProfile>,
+    pub system_openal_path: Option<&'a Path>,
+}
+
+/// Detects a host-installed `libopenal.so.1` on Linux so older LWJGL 3.2.x versions
+/// (MC 1.13–1.18.2) work reliably on PipeWire instead of failing with the bundled 2018 binary.
+pub fn detect_system_openal_linux() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(target_arch = "aarch64")]
+        const CANDIDATES: [&str; 3] = [
+            "/usr/lib/libopenal.so.1",
+            "/usr/lib/aarch64-linux-gnu/libopenal.so.1",
+            "/usr/lib64/libopenal.so.1",
+        ];
+        #[cfg(not(target_arch = "aarch64"))]
+        const CANDIDATES: [&str; 3] = [
+            "/usr/lib/libopenal.so.1",
+            "/usr/lib/x86_64-linux-gnu/libopenal.so.1",
+            "/usr/lib64/libopenal.so.1",
+        ];
+        for path in CANDIDATES {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn expand_placeholders(input: &str, vars: &HashMap<&str, String>) -> String {
@@ -326,6 +358,8 @@ pub fn build_launch_command(params: &BuildCommandParams<'_>) -> Result<LaunchCom
         args.push(format!("-javaagent:{}=ely.by", injector_jar.display()));
     }
 
+    let has_lwjgl_openal = classpath.to_ascii_lowercase().contains("lwjgl-openal");
+
     if !params.merged.jvm_arguments.is_empty() {
         let mut manifest_jvm = expand_argument_entries(
             &params.merged.jvm_arguments,
@@ -334,6 +368,21 @@ pub fn build_launch_command(params: &BuildCommandParams<'_>) -> Result<LaunchCom
             &vars,
         );
         ensure_client_in_ignore_list(&mut manifest_jvm, params.client_jar);
+
+        let user_or_manifest_set_openal = args
+            .iter()
+            .chain(manifest_jvm.iter())
+            .any(|a| a.starts_with("-Dorg.lwjgl.openal.libname="));
+        if params.platform.os == OsKind::Linux
+            && has_lwjgl_openal
+            && !user_or_manifest_set_openal
+            && let Some(openal_path) = params.system_openal_path
+        {
+            args.push(format!(
+                "-Dorg.lwjgl.openal.libname={}",
+                openal_path.display()
+            ));
+        }
 
         let has_lib_path = manifest_jvm
             .iter()
@@ -357,6 +406,19 @@ pub fn build_launch_command(params: &BuildCommandParams<'_>) -> Result<LaunchCom
         }
     } else {
         // Legacy format (e.g. Minecraft 1.12.2) lacks `arguments.jvm`
+        let user_set_openal = args
+            .iter()
+            .any(|a| a.starts_with("-Dorg.lwjgl.openal.libname="));
+        if params.platform.os == OsKind::Linux
+            && has_lwjgl_openal
+            && !user_set_openal
+            && let Some(openal_path) = params.system_openal_path
+        {
+            args.push(format!(
+                "-Dorg.lwjgl.openal.libname={}",
+                openal_path.display()
+            ));
+        }
         args.push(format!(
             "-Djava.library.path={}",
             params.natives_dir.display()
@@ -1037,6 +1099,8 @@ async fn run_launch_inner(
         }
     }
 
+    let system_openal_path = detect_system_openal_linux();
+
     let spec = build_launch_command(&BuildCommandParams {
         java_binary: &java_runtime.path,
         merged: &merged,
@@ -1051,7 +1115,23 @@ async fn run_launch_inner(
         platform,
         features: &features,
         hardware: hardware_profile.as_ref(),
+        system_openal_path: system_openal_path.as_deref(),
     })?;
+
+    if let Some(openal_flag) = spec
+        .args
+        .iter()
+        .find(|a| a.starts_with("-Dorg.lwjgl.openal.libname="))
+    {
+        emit_event(
+            events,
+            LaunchEvent::LogLine {
+                is_stderr: false,
+                line: format!("[Koster] Системный OpenAL (PipeWire): {openal_flag}"),
+            },
+        )
+        .await;
+    }
 
     if !spec.env_vars.is_empty() {
         let envs_display = spec
@@ -1474,6 +1554,7 @@ mod tests {
             },
             features: &LaunchFeatures::default(),
             hardware: None,
+            system_openal_path: None,
         })
         .unwrap();
 
@@ -1547,6 +1628,7 @@ mod tests {
             },
             features: &LaunchFeatures::default(),
             hardware: None,
+            system_openal_path: None,
         })
         .unwrap();
 
@@ -1609,6 +1691,7 @@ mod tests {
             },
             features: &LaunchFeatures::default(),
             hardware: None,
+            system_openal_path: None,
         })
         .unwrap();
 
@@ -1682,6 +1765,7 @@ mod tests {
             },
             features: &LaunchFeatures::default(),
             hardware: None,
+            system_openal_path: None,
         })
         .unwrap();
 
@@ -1696,5 +1780,146 @@ mod tests {
             duplicate_check[0],
             "-DignoreList=bootstraplauncher,1.21.4.jar,asm"
         );
+    }
+
+    #[test]
+    fn build_launch_command_injects_system_openal_on_linux_without_duplicates() {
+        let tmp = tempdir().unwrap();
+        let paths = KosterPaths::from_root(tmp.path().to_path_buf());
+        let config = AppConfig::default();
+        let mut instance = InstanceConfig {
+            id: "mc-1-16-5".to_string(),
+            name: "MC 1.16.5".to_string(),
+            mc_version: "1.16.5".to_string(),
+            loader: ModLoader::Vanilla,
+            memory_mb: Some(4096),
+            java_path: None,
+            jvm_args: Vec::new(),
+            prefer_discrete_gpu: false,
+            icon_file: None,
+            background_file: None,
+            created_at_unix: 0,
+            last_played_unix: None,
+        };
+        let account = Account {
+            id: Uuid::new_v4(),
+            username: "Steve".to_string(),
+            mc_uuid: offline_minecraft_uuid("Steve"),
+            kind: AccountKind::Offline,
+            skin_file: None,
+            skin_model: crate::accounts::SkinModel::Classic,
+        };
+
+        let mut merged = sample_merged_modern();
+        merged.libraries.push(crate::minecraft::fabric::ResolvedLibrary {
+            name: "org.lwjgl:lwjgl-openal:3.2.2".to_string(),
+            key: (
+                "org.lwjgl".to_string(),
+                "lwjgl-openal".to_string(),
+                None,
+            ),
+            relative_path: "org/lwjgl/lwjgl-openal/3.2.2/lwjgl-openal-3.2.2.jar".to_string(),
+            url: None,
+            sha1: None,
+            is_native: false,
+            extract_exclude: Vec::new(),
+        });
+
+        let game_dir = paths.instance_dir("mc-1-16-5").join("game");
+        let natives_dir = paths.versions_dir().join("1.16.5").join("natives");
+        let client_jar = paths.versions_dir().join("1.16.5").join("1.16.5.jar");
+        let openal_sys = Path::new("/usr/lib/libopenal.so.1");
+
+        // 1. Linux + lwjgl-openal -> injects `-Dorg.lwjgl.openal.libname=...` BEFORE `-cp` and main_class
+        let spec = build_launch_command(&BuildCommandParams {
+            java_binary: Path::new("/usr/bin/java"),
+            merged: &merged,
+            instance: &instance,
+            config: &config,
+            account: &account,
+            paths: &paths,
+            game_dir: &game_dir,
+            natives_dir: &natives_dir,
+            client_jar: &client_jar,
+            authlib_injector: None,
+            platform: Platform {
+                os: OsKind::Linux,
+                arch: ArchKind::X86_64,
+            },
+            features: &LaunchFeatures::default(),
+            hardware: None,
+            system_openal_path: Some(openal_sys),
+        })
+        .unwrap();
+
+        let expected_flag = "-Dorg.lwjgl.openal.libname=/usr/lib/libopenal.so.1";
+        let openal_idx = spec.args.iter().position(|a| a == expected_flag).unwrap();
+        let cp_idx = spec.args.iter().position(|a| a == "-cp").unwrap();
+        let main_idx = spec
+            .args
+            .iter()
+            .position(|a| a == &merged.main_class)
+            .unwrap();
+        assert!(openal_idx < cp_idx);
+        assert!(openal_idx < main_idx);
+
+        // 2. If user already provided `-Dorg.lwjgl.openal.libname=...`, never duplicate it
+        instance
+            .jvm_args
+            .push("-Dorg.lwjgl.openal.libname=/custom/libopenal.so".to_string());
+        let spec_custom = build_launch_command(&BuildCommandParams {
+            java_binary: Path::new("/usr/bin/java"),
+            merged: &merged,
+            instance: &instance,
+            config: &config,
+            account: &account,
+            paths: &paths,
+            game_dir: &game_dir,
+            natives_dir: &natives_dir,
+            client_jar: &client_jar,
+            authlib_injector: None,
+            platform: Platform {
+                os: OsKind::Linux,
+                arch: ArchKind::X86_64,
+            },
+            features: &LaunchFeatures::default(),
+            hardware: None,
+            system_openal_path: Some(openal_sys),
+        })
+        .unwrap();
+
+        let openal_flags: Vec<&String> = spec_custom
+            .args
+            .iter()
+            .filter(|a| a.starts_with("-Dorg.lwjgl.openal.libname="))
+            .collect();
+        assert_eq!(openal_flags, vec!["-Dorg.lwjgl.openal.libname=/custom/libopenal.so"]);
+
+        // 3. Non-Linux platform does not inject Linux system OpenAL flag
+        instance.jvm_args.clear();
+        let spec_win = build_launch_command(&BuildCommandParams {
+            java_binary: Path::new("C:\\Java\\bin\\java.exe"),
+            merged: &merged,
+            instance: &instance,
+            config: &config,
+            account: &account,
+            paths: &paths,
+            game_dir: &game_dir,
+            natives_dir: &natives_dir,
+            client_jar: &client_jar,
+            authlib_injector: None,
+            platform: Platform {
+                os: OsKind::Windows,
+                arch: ArchKind::X86_64,
+            },
+            features: &LaunchFeatures::default(),
+            hardware: None,
+            system_openal_path: Some(openal_sys),
+        })
+        .unwrap();
+        assert!(!spec_win
+            .args
+            .iter()
+            .any(|a| a.starts_with("-Dorg.lwjgl.openal.libname=")));
     }
 }

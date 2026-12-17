@@ -111,6 +111,8 @@ fn main() {
             commands::clear_account_skin_cmd,
             commands::delete_library_skin_cmd,
             commands::check_instance_has_csl_cmd,
+            commands::check_instance_has_3d_skins_cmd,
+            commands::install_3d_skins_mod_cmd,
             // External Launcher Importer
             commands::discover_external_launchers_cmd,
             commands::inspect_custom_folder_cmd,

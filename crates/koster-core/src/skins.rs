@@ -380,6 +380,29 @@ pub fn has_custom_skin_loader(game_dir: &Path) -> bool {
     false
 }
 
+/// Returns `true` if an enabled `3D Skin Layers` mod JAR (`3dskinlayers` / `skinlayers3d`)
+/// is present in `<game_dir>/mods/`, ignoring `.disabled` files.
+pub fn has_3d_skin_layers(game_dir: &Path) -> bool {
+    let mods_dir = game_dir.join("mods");
+    let Ok(entries) = fs::read_dir(&mods_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Ok(ft) = entry.file_type()
+            && !ft.is_file()
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".jar")
+            && (name.contains("3dskinlayers") || name.contains("skinlayers3d"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensures `CustomSkinLoader.json` has `LocalSkin` first in `loadlist` (before `ElyByAPI` & `MojangAPI`).
 fn ensure_csl_local_skin_config(game_dir: &Path) -> Result<()> {
     let csl_dir = game_dir.join("CustomSkinLoader");
@@ -733,5 +756,32 @@ mod tests {
         assert!(reselected.skin_file.is_some());
         delete_library_skin(&paths, &lib_name).unwrap();
         assert!(list_library_skins(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn has_3d_skin_layers_detects_enabled_jar_and_ignores_disabled() {
+        let tmp = tempdir().unwrap();
+        let game_dir = tmp.path().join("game");
+        let mods_dir = game_dir.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        assert!(!has_3d_skin_layers(&game_dir));
+
+        // Disabled file must be ignored
+        let disabled = mods_dir.join("skinlayers3d-fabric-1.7.4-mc1.21.4.jar.disabled");
+        fs::write(&disabled, b"jar").unwrap();
+        assert!(!has_3d_skin_layers(&game_dir));
+
+        // Enabled `skinlayers3d-*.jar` is detected
+        let enabled_a = mods_dir.join("skinlayers3d-fabric-1.7.4-mc1.21.4.jar");
+        fs::write(&enabled_a, b"jar").unwrap();
+        assert!(has_3d_skin_layers(&game_dir));
+
+        // Enabled `3dskinlayers-*.jar` is also detected
+        fs::remove_file(&enabled_a).unwrap();
+        assert!(!has_3d_skin_layers(&game_dir));
+        let enabled_b = mods_dir.join("3dskinlayers-neoforge-1.8.0.jar");
+        fs::write(&enabled_b, b"jar").unwrap();
+        assert!(has_3d_skin_layers(&game_dir));
     }
 }

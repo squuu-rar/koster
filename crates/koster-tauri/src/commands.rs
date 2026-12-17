@@ -22,10 +22,11 @@ use koster_core::{
     fetch_curseforge_file_changelog, fetch_curseforge_project_details,
     fetch_curseforge_project_versions, fetch_fabric_loaders, fetch_forge_versions,
     fetch_modrinth_project_details, fetch_modrinth_project_versions, fetch_neoforge_versions,
-    fetch_version_manifest, find_and_attach_modpack_cover_by_name, has_custom_skin_loader,
-    import_external_profile, import_world_from_folder, import_world_from_zip,
-    index_untracked_content, inspect_custom_minecraft_folder,
-    inspect_modpack_archive, install_curseforge_content, install_curseforge_pack_from_file,
+    fetch_version_manifest, find_and_attach_modpack_cover_by_name, has_3d_skin_layers,
+    has_custom_skin_loader, import_external_profile, import_world_from_folder,
+    import_world_from_zip, index_untracked_content, inspect_custom_minecraft_folder,
+    inspect_modpack_archive, install_3d_skin_layers_mod, install_curseforge_content,
+    install_curseforge_pack_from_file,
     install_curseforge_specific_file, install_modpack_from_catalog, install_modrinth_project,
     install_modrinth_specific_version, install_mrpack_from_file, install_optimization_mods,
     install_skins_mod_preset, is_predominantly_cyrillic, list_installed_content,
@@ -2682,6 +2683,32 @@ pub async fn check_instance_has_csl_cmd(
     tokio::task::spawn_blocking(move || has_custom_skin_loader(&game_dir))
         .await
         .map_err(|e| format!("Сбой фоновой задачи: {e}"))
+}
+
+#[tauri::command]
+pub async fn check_instance_has_3d_skins_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<bool, String> {
+    let game_dir = state
+        .instance_manager
+        .game_dir(&instance_id)
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || has_3d_skin_layers(&game_dir))
+        .await
+        .map_err(|e| format!("Сбой фоновой задачи: {e}"))
+}
+
+#[tauri::command]
+pub async fn install_3d_skins_mod_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<InstallModOutcome, String> {
+    let http = state.http_client().await;
+    let mgr = state.instance_manager.clone();
+    install_3d_skin_layers_mod(&http, &mgr, &instance_id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

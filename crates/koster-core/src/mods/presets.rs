@@ -447,15 +447,41 @@ pub async fn install_optimization_mods_with_base(
     Ok(report)
 }
 
-/// Installs `CustomSkinLoader` from Modrinth and initializes an Ely.by-first configuration
-/// if `<game_dir>/CustomSkinLoader/CustomSkinLoader.json` does not exist yet.
+/// Installs the `3D Skin Layers` mod (`slug: "3dskinlayers"`, Modrinth ID `zV5r3pPn`)
+/// into the instance's `mods/` directory for Fabric, Forge, or NeoForge.
+pub async fn install_3d_skin_layers_mod(
+    http: &HttpClient,
+    mgr: &InstanceManager,
+    instance_id: &str,
+) -> Result<InstallModOutcome> {
+    let instance = mgr.get(instance_id)?;
+    install_modrinth_project(
+        http,
+        mgr,
+        instance_id,
+        "3dskinlayers",
+        Some("3D Skin Layers"),
+        None,
+        &instance.mc_version,
+        &instance.loader,
+        ContentKind::Mods,
+        false,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Installs `CustomSkinLoader` from Modrinth, initializes an Ely.by-first configuration
+/// if `<game_dir>/CustomSkinLoader/CustomSkinLoader.json` does not exist yet, and best-effort
+/// adds `3D Skin Layers` when a compatible build exists for the instance's MC/loader version.
 pub async fn install_skins_mod_preset(
     http: &HttpClient,
     mgr: &InstanceManager,
     instance_id: &str,
 ) -> Result<InstallModOutcome> {
     let instance = mgr.get(instance_id)?;
-    let outcome = install_modrinth_project(
+    let mut outcome = install_modrinth_project(
         http,
         mgr,
         instance_id,
@@ -471,8 +497,8 @@ pub async fn install_skins_mod_preset(
     )
     .await?;
 
-    let csl_config_path = mgr
-        .game_dir(instance_id)?
+    let game_dir = mgr.game_dir(instance_id)?;
+    let csl_config_path = game_dir
         .join("CustomSkinLoader")
         .join("CustomSkinLoader.json");
 
@@ -504,6 +530,39 @@ pub async fn install_skins_mod_preset(
     })
     .await
     .map_err(|err| KosterError::Io(std::io::Error::other(err.to_string())))??;
+
+    // Best-effort companion: install 3D Skin Layers if not already present (never fails preset on legacy MC)
+    let game_dir_check = game_dir.clone();
+    let already_has_3d = tokio::task::spawn_blocking(move || {
+        crate::skins::has_3d_skin_layers(&game_dir_check)
+    })
+    .await
+    .unwrap_or(false);
+
+    if !already_has_3d {
+        match install_3d_skin_layers_mod(http, mgr, instance_id).await {
+            Ok(layers) => {
+                for f in layers.installed_files {
+                    if !outcome.installed_files.contains(&f) {
+                        outcome.installed_files.push(f);
+                    }
+                }
+                for dep in layers.installed_dependencies {
+                    if !outcome.installed_dependencies.contains(&dep) {
+                        outcome.installed_dependencies.push(dep);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    instance = instance_id,
+                    mc_version = %instance.mc_version,
+                    error = %err,
+                    "3D Skin Layers is unavailable for this MC/loader version; continuing with CustomSkinLoader"
+                );
+            }
+        }
+    }
 
     Ok(outcome)
 }

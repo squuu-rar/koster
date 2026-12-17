@@ -45,8 +45,9 @@ pub use microsoft::{
 };
 pub use minecraft::{
     FabricLoaderEntry, ForgeLikeKind, LaunchCancelToken, LaunchEvent, LaunchRequest,
-    LoaderProfileOverlay, VersionEntry, VersionManifest, fetch_fabric_loaders,
-    fetch_forge_versions, fetch_neoforge_versions, fetch_version_manifest, run_launch_pipeline,
+    LoaderProfileOverlay, VersionEntry, VersionManifest, detect_system_openal_linux,
+    fetch_fabric_loaders, fetch_forge_versions, fetch_neoforge_versions, fetch_version_manifest,
+    run_launch_pipeline,
 };
 pub use mods::{
     CatalogCategory, CatalogSort, CfFileInfo, CfModSummary, ConflictSeverity, ContentKind,
@@ -68,7 +69,8 @@ pub use mods::{
     infer_image_ext, inspect_modpack_archive, install_curseforge_content, install_curseforge_mod,
     install_curseforge_pack_from_file, install_curseforge_specific_file,
     install_modpack_from_catalog, install_modrinth_project, install_modrinth_specific_version,
-    install_mrpack_from_file, install_optimization_mods, install_skins_mod_preset,
+    install_mrpack_from_file, install_3d_skin_layers_mod, install_optimization_mods,
+    install_skins_mod_preset,
     is_predominantly_cyrillic, list_installed_content, list_installed_mods,
     lookup_modrinth_files_by_sha1, parse_modrinth_cdn_url, read_cached_image_if_present,
     record_installed_content_batch, remove_content, remove_existing_project_files, remove_mod,
@@ -91,8 +93,8 @@ pub use optimizer::{
 pub use paths::KosterPaths;
 pub use skins::{
     AppliedSkinMode, KOSTER_SKIN_PACK_FILENAME, LibrarySkinEntry, MAX_SKIN_BYTES,
-    account_skin_path, clear_account_skin, delete_library_skin, has_custom_skin_loader,
-    is_safe_skin_filename, library_skin_path, list_library_skins, parse_png_dimensions,
-    select_account_skin_from_library, set_account_skin_from_file, set_account_skin_model,
-    sync_local_skin_for_launch, validate_minecraft_skin_png,
+    account_skin_path, clear_account_skin, delete_library_skin, has_3d_skin_layers,
+    has_custom_skin_loader, is_safe_skin_filename, library_skin_path, list_library_skins,
+    parse_png_dimensions, select_account_skin_from_library, set_account_skin_from_file,
+    set_account_skin_model, sync_local_skin_for_launch, validate_minecraft_skin_png,
 };

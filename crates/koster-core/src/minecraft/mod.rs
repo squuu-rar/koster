@@ -16,7 +16,7 @@ pub use forge_like::{
 };
 pub use launch::{
     BuildCommandParams, LaunchCancelToken, LaunchCommandSpec, LaunchEvent, LaunchRequest,
-    build_launch_command, run_launch_pipeline,
+    build_launch_command, detect_system_openal_linux, run_launch_pipeline,
 };
 pub use manifest::{
     ArgumentEntry, AssetIndex, AssetIndexRef, AssetObject, VersionDetails, VersionEntry,
